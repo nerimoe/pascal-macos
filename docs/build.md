@@ -5,10 +5,9 @@ component. Keep build output outside the repository.
 
 Everything here can be downloaded, except the PMU files:
 
-> **The PMU files are not published.** Clock changes, compression and cutting the power in sleep need NVIDIA's signed PMU
-> firmware from the 580 driver and data captured from that driver while it ran on this laptop. They are NVIDIA's, so they
-> are not here. `rust/nvhw/src/pmu.rs` pins their sizes and fingerprints and refuses others: they belong to one VBIOS.
-> Without them the kext builds, but the GPU stays at its start-up clocks. That variant was only compiled lately, not run.
+> **Clock changes, compression and cutting the power in sleep need the PMU files.** They are NVIDIA's and not in this
+> repository. [Getting the PMU files](pmu-files.md) explains how to extract them. Without them the kext builds, but the GPU stays at its
+> start-up clocks. That variant was only compiled lately, not run.
 
 ## 1. Firmware
 
@@ -16,8 +15,8 @@ Everything here can be downloaded, except the PMU files:
 tools/repro/firmware.sh ~/pascal-fw/nvidia/gp108
 ```
 
-This downloads the files from linux-firmware and checks them. `PGPU_FW_DIR` selects another directory. The PMU files, if you
-have them, go into its `pmu/` directory; `pmu_firmware` in `rust/pascal-gpu-ffi/src/lib.rs` lists them.
+This downloads the files from linux-firmware and checks them. `PGPU_FW_DIR` selects another directory. The
+[PMU files](pmu-files.md) go into its `pmu/` directory.
 
 ## 2. PascalGPU.kext
 

@@ -9,29 +9,36 @@ for compute and off-screen rendering.
 It is a personal, experimental project for **one machine**: MX250 `10de:1d13`, i7-10710U, macOS 15.7 or 26.7, OpenCore.
 The VBIOS is pinned and the power sequence uses this laptop's GPIOs. Do not expect it to run elsewhere unchanged.
 
-**You cannot rebuild all of it from this repository.** Clock changes, compression and power-off in sleep need NVIDIA files that
-are not published here ([details](docs/build.md)). There are no ready-made binaries.
-
 ## What works
 
-| Area | State |
-|---|---|
-| Metal compute and off-screen rendering | Works. 123 of 125 suite cases pass and 2 are skipped |
-| Geekbench 7.1.0 GPU (Metal) | All 11 workloads complete without errors; score 11410 |
-| llama.cpp on Metal | Works; GPU and CPU runs produced the same 64 tokens |
-| Games | Muse Dash and manosaba (Unity 6) run |
-| Chrome | Works, with its sandbox on. Animated test page at 2600x1494: 60 frames/s without blur, like the Intel GPU; about 35 with blur, where the Intel GPU reaches 25 to 28 |
-| Clocks | Scales between idle, nominal and boost, with temperature limits |
-| Activity Monitor | Shows the MX250's utilisation |
-| Sleep | The GPU's power is cut in sleep. VRAM is saved before and restored after; 6 of 6 real lid sleeps were fine. A failed wake is retried after a power cycle (0.9.6); if that fails too, later sleeps still cut the power |
-| A hung or faulting GPU program | Only that process loses its device; the GPU recovers. A shader that never ends is killed after 60 s, after about 4 s when another program needs the GPU, or 2 s after its process exits |
+✅ works　⚠️ with limits　❌ not supported　🔑 needs the [PMU files, which you extract yourself](docs/pmu-files.md)
 
-Not supported: driving a display from the MX250, video encode/decode, sparse textures. Frames shown on
-screen are written by the MX250 into system memory, where the Intel GPU picks them up. A copy
-engine does that (8 ms at 2880x1800) while the MX250 draws the next frame.
+| Feature | State | Notes |
+|---|---|---|
+| Metal compute | ✅ | 123 of 125 suite cases pass, 2 are skipped |
+| Metal off-screen rendering | ✅ | Apps can choose the MX250 to draw; the Intel GPU shows the result |
+| Games | ✅ | Muse Dash and manosaba (Unity 6) tried, started with the launcher |
+| Chrome | ✅ | With its sandbox on. Animated test page at 2600x1494: 60 frames/s, like the Intel GPU; with blur about 35, where the Intel GPU reaches 25 to 28 |
+| llama.cpp | ✅ | The same 64 tokens as on the CPU |
+| Geekbench 7.1.0 GPU | ✅ | All 11 workloads, score 11410 |
+| Load in Activity Monitor | ✅ | |
+| Recovery from a hung program | ✅ | Only the faulty program loses the GPU |
+| Automatic clocks | ✅ 🔑 | Idle, nominal and boost, with temperature limits |
+| Compression of video memory | ✅ 🔑 | Saves bandwidth, not space |
+| Power-off in sleep, and wake | ✅ 🔑 | Video memory is saved and restored. The last 6 lid sleeps all woke; some needed the automatic second try |
+| Many programs at once | ⚠️ | 0.9.8 ran out at about 62 programs. 0.9.9 raises the limit; not yet confirmed on the laptop |
+| Showing frames on the screen | ⚠️ | They are copied from the MX250 to system memory first: 8 ms at 2880x1800, while the GPU draws the next frame |
+| Games with anti-cheat | ❌ | The launcher injects code: do not use it with them |
+| Displays connected to the MX250 | ❌ | |
+| Video encoding and decoding | ❌ | Stays on the Intel GPU |
+| Sparse textures | ❌ | |
+| Other cards or laptops | ❌ | The driver accepts one VBIOS |
 
 **Version:** PascalGPU in this repository is 0.9.9. It is built, unit-tested and link-checked, but has not run on the
-laptop yet. The last version in real use is 0.9.8.
+laptop yet. The last version in real use is 0.9.8; the results above are from it and earlier ones, **all with
+the PMU files**. Without them the GPU stays at its start-up clocks and is much slower.
+
+There are no ready-made binaries: you have to [build](docs/build.md) it.
 
 ## Running it
 
@@ -39,7 +46,7 @@ laptop yet. The last version in real use is 0.9.8.
 
 [Build and install](docs/build.md) has every step. In short:
 
-1. Download the inputs, then build the two kexts, the Metal plugin and the translator (steps 1 to 4).
+1. Download the inputs, [extract the PMU files](docs/pmu-files.md) if you want them, then build the two kexts, the Metal plugin and the translator (steps 1 to 4).
 2. **Back up the EFI partition**, change OpenCore, reboot (step 5).
 3. Install the userland, reboot again (step 6).
 
@@ -115,8 +122,8 @@ SSDT-RP13PWR                   switches the GPU's power in sleep
 | `userland/` | Mesa backend and patches, NullMoth patches |
 | `acpi/` | Our SSDT source |
 | `tests/` | [Tests](tests/README.md) |
-| `tools/` | `install/`, `repro/` (builds), `mx250run/` (launcher) |
-| `docs/` | [Build and install](docs/build.md), [architecture](docs/architecture.md), [hardware specs](docs/spec/) |
+| `tools/` | `install/`, `repro/` (builds), `mx250run/` (launcher), `pmu/` (PMU files) |
+| `docs/` | [Build and install](docs/build.md), [PMU files](docs/pmu-files.md), [architecture](docs/architecture.md), [hardware specs](docs/spec/) |
 
 ## What it changes on your Mac
 
