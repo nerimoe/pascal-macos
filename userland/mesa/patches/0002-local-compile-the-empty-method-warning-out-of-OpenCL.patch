@@ -1,0 +1,35 @@
+From 98398e52a16d7a507e377daa3c7cc9774cfdf33b Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 15 Oct 2026 12:13:20 -0700
+Subject: [PATCH 2/3] local: compile the empty-method warning out of OpenCL
+ (static var crashes vtn_bindgen2)
+
+---
+ src/nouveau/headers/nv_push.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/nouveau/headers/nv_push.h b/src/nouveau/headers/nv_push.h
+index 18583c484c8..51b9330e66d 100644
+--- a/src/nouveau/headers/nv_push.h
++++ b/src/nouveau/headers/nv_push.h
+@@ -132,6 +132,7 @@ __push_verify(struct nv_push *push)
+     * vk_meta_draw_volume) reached here with an empty method and aborted Chess,
+     * mediaanalysisd and several video apps.  Warn once and continue, as the
+     * stale rasterization-samples assert in nvk_cmd_draw.c was downgraded. */
++#ifndef __OPENCL_VERSION__
+    if (last_count == 0) {
+       static int warned;
+       if (!warned) {
+@@ -141,6 +142,9 @@ __push_verify(struct nv_push *push)
+ #endif
+       }
+    }
++#else
++   (void)last_count;
++#endif
+ }
+ 
+ static inline void
+-- 
+2.39.5 (Apple Git-154)
+

@@ -1,0 +1,64 @@
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2289,7 +2289,7 @@
+ }
+ 
+ static bool
+-nak_cg_punroll_plan_loop(nir_loop *loop, struct nak_cg_punroll_plan *p)
++nak_cg_punroll_plan_loop(nir_loop *loop, struct nak_cg_punroll_plan *p, bool allow_alu)
+ {
+    if (loop->control == nir_loop_control_dont_unroll || nir_loop_has_continue_construct(loop))
+       return false;
+@@ -2315,8 +2315,18 @@
+    unsigned loads = 0;
+    int ca = nak_cg_punroll_block_cost(a, true, false, &loads);
+    int cz = nak_cg_punroll_block_cost(z, false, true, &loads);
+-   if (ca < 0 || cz < 0 || loads == 0)
+-      return false;
++   if (ca < 0 || cz < 0)
++      return false;
++   if (loads == 0) {
++      if (!allow_alu)
++         return false;
++      nir_foreach_instr(instr, a)
++         if (instr->type == nir_instr_type_intrinsic)
++            return false;
++      nir_foreach_instr(instr, z)
++         if (instr->type == nir_instr_type_intrinsic)
++            return false;
++   }
+    unsigned cost = ca + cz;
+    unsigned f = cost <= 24 ? 8 : cost <= 48 ? 4 : 0;
+    while (f > 1 && f * loads > (nak_cg_punroll2_enabled() ? 8 : 16))
+@@ -2453,10 +2463,12 @@
+ }
+ 
+ static bool
+-nak_cg_punroll(nir_shader *nir)
++nak_cg_punroll(nir_shader *nir, unsigned sm)
+ {
+    if (!nak_cg_punroll_enabled() || (nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_KERNEL))
+       return false;
++   const char *alu = getenv("NVMTL_NAK_SM50_ALU_PUNROLL");
++   const bool allow_alu = sm >= 50 && sm < 70 && alu && !strcmp(alu, "1");
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+       nir_metadata_require(impl, nir_metadata_block_index);
+@@ -2466,7 +2478,7 @@
+          nir_cf_node *parent = block->cf_node.parent;
+          if (np < ARRAY_SIZE(plans) && parent->type == nir_cf_node_loop &&
+              nir_loop_first_block(nir_cf_node_as_loop(parent)) == block &&
+-             nak_cg_punroll_plan_loop(nir_cf_node_as_loop(parent), &plans[np]))
++             nak_cg_punroll_plan_loop(nir_cf_node_as_loop(parent), &plans[np], allow_alu))
+             np++;
+       }
+       for (unsigned i = 0; i < np; i++) {
+@@ -2519,7 +2531,7 @@
+               (unsigned)nvmtl_raw_selected_nir(nir),
+               (unsigned)raw_pressure, nvmtl_raw_budget(nir));
+    }
+-   if (!raw_pressure && OPT(nir, nak_cg_punroll))
++   if (!raw_pressure && OPT(nir, nak_cg_punroll, nak->sm))
+       nak_optimize_nir(nir, nak);
+ 
+    const nir_lower_subgroups_options subgroups_options = {

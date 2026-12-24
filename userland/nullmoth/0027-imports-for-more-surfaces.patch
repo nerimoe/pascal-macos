@@ -1,0 +1,14 @@
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -9563,7 +9563,10 @@
+ static uint64_t nvmtl_host_pages_cap(void)
+ {
+     static int64_t cap = -1;
+-    if (cap < 0) { const char *e = getenv("NVMTL_HOST_PAGES_MB"); cap = (e && *e) ? (int64_t)atoll(e) << 20 : (int64_t)256 << 20; if (cap < 0) cap = 0; }
++    // A surface beyond the cap is copied out twice, the second time by the CPU. Chrome keeps more than 256 MB of tiles, and
++    // every fourth copy of a frame went that way: a sixteenth of the memory, at least 256 MB.
++    if (cap < 0) { const char *e = getenv("NVMTL_HOST_PAGES_MB"); uint64_t ram = 0; size_t n = sizeof ram; if (sysctlbyname("hw.memsize", &ram, &n, NULL, 0)) ram = 0;
++        cap = (e && *e) ? (int64_t)atoll(e) << 20 : (int64_t)(ram / 16 > (256ull << 20) ? ram / 16 : 256ull << 20); if (cap < 0) cap = 0; }
+     return (uint64_t)cap;
+ }
+ void nvmtl_vk_host_pages_drop(nvk_buffer *cache)

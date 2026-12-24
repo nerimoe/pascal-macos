@@ -1,0 +1,125 @@
+From 6931c1a0c0d7b04b583c5a500e828ee193ef525d Mon Sep 17 00:00:00 2001
+From: pascal-macos <pascal-macos@localhost>
+Date: Thu, 15 Oct 2026 13:35:28 -0700
+Subject: [PATCH 3/3] nvk: add nvkmd/pascal backend for the PascalGPU IOKit
+ kext (GP10x on macOS)
+
+New nvkmd backend talking to PascalGPU.kext (pascal_gpu_uapi.h v1) through
+IOKit: pdev/dev/mem/va/ctx plus a binary+timeline vk_sync type backed by
+(channel, seq) points.  nvkmd_enum_pdev() tries PascalGPU first and falls
+back to nvrm when no PascalGPU service exists (NVK_KMD=pascal|nvrm forces).
+nvmtl_nvk_surface_dirty() only forwards to nvrm on the nvrm backend.
+---
+ src/nouveau/vulkan/meson.build                |  17 +
+ src/nouveau/vulkan/nvk_device_memory.c        |   5 +
+ src/nouveau/vulkan/nvkmd/nvkmd.c              |  20 +
+ .../vulkan/nvkmd/pascal/nvkmd_pascal.h        | 252 ++++++++
+ .../vulkan/nvkmd/pascal/nvkmd_pascal_ctx.c    | 577 ++++++++++++++++++
+ .../vulkan/nvkmd/pascal/nvkmd_pascal_dev.c    | 139 +++++
+ .../vulkan/nvkmd/pascal/nvkmd_pascal_mem.c    | 288 +++++++++
+ .../vulkan/nvkmd/pascal/nvkmd_pascal_pdev.c   | 277 +++++++++
+ .../vulkan/nvkmd/pascal/nvkmd_pascal_sync.c   | 431 +++++++++++++
+ .../vulkan/nvkmd/pascal/nvkmd_pascal_va.c     | 209 +++++++
+ .../vulkan/nvkmd/pascal/pascal_gpu_uapi.h     | 144 +++++
+ src/nouveau/vulkan/nvkmd/pascal/pgpu_iokit.c  | 179 ++++++
+ src/nouveau/vulkan/nvkmd/pascal/pgpu_iokit.h  |  59 ++
+ 13 files changed, 2597 insertions(+)
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/nvkmd_pascal.h
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/nvkmd_pascal_ctx.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/nvkmd_pascal_dev.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/nvkmd_pascal_mem.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/nvkmd_pascal_pdev.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/nvkmd_pascal_sync.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/nvkmd_pascal_va.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/pascal_gpu_uapi.h
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/pgpu_iokit.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/pascal/pgpu_iokit.h
+
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+index 024db71e835..ab8f6a45c53 100644
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -125,6 +125,23 @@ if host_machine.system() == 'darwin'
+ endif
+ nvk_files += nvrm_files
+ 
++# PascalGPU kext backend (GP10x on macOS).  nvkmd_enum_pdev() tries it before
++# nvrm; NVK_KMD=pascal|nvrm forces one of them.
++if host_machine.system() == 'darwin'
++  nvk_files += files(
++    'nvkmd/pascal/nvkmd_pascal.h',
++    'nvkmd/pascal/nvkmd_pascal_ctx.c',
++    'nvkmd/pascal/nvkmd_pascal_dev.c',
++    'nvkmd/pascal/nvkmd_pascal_mem.c',
++    'nvkmd/pascal/nvkmd_pascal_pdev.c',
++    'nvkmd/pascal/nvkmd_pascal_sync.c',
++    'nvkmd/pascal/nvkmd_pascal_va.c',
++    'nvkmd/pascal/pascal_gpu_uapi.h',
++    'nvkmd/pascal/pgpu_iokit.c',
++    'nvkmd/pascal/pgpu_iokit.h',
++  )
++endif
++
+ nvkcl_files = files(
+   'cl/nvk_query.cl',
+   'cl/nvk_copy_indirect.cl',
+diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+index c7608be293b..343229a80cd 100644
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -92,12 +92,17 @@ nvk_memory_type_flags(const VkMemoryType *type,
+    return flags;
+ }
+ 
++extern const struct nvkmd_dev_ops nvkmd_nvrm_dev_ops;
++
+ __attribute__((visibility("default"))) uint32_t
+ nvmtl_nvk_surface_dirty(VkDevice device, uint32_t surfaceID, uint32_t plane)
+ {
+    VK_FROM_HANDLE(nvk_device, dev, device);
+    if (dev == NULL || dev->nvkmd == NULL)
+       return 0x80000002u;
++   /* IOSurface sharing is an NVRM escape; other backends (pascal) lack it */
++   if (dev->nvkmd->ops != &nvkmd_nvrm_dev_ops)
++      return 0x80000001u;
+    return nvkmd_nvrm_surface_dirty(dev->nvkmd, surfaceID, plane);
+ }
+ 
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
+index 80b0cdb63a6..0f7af4c8f0f 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -8,6 +8,12 @@
+ #include "util/cache_ops.h"
+ #include "util/u_math.h"
+ #include "nvrm/nvkmd_nvrm.h"
++#ifdef __APPLE__
++#include "pascal/nvkmd_pascal.h"
++#endif
++
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include <inttypes.h>
+ #include <unistd.h>
+@@ -88,6 +94,20 @@ nvkmd_enum_pdev(struct vk_object_base *log_obj,
+                 nvkmd_enum_pdev_visitor visitor,
+                 void *arg)
+ {
++#ifdef __APPLE__
++   /* PascalGPU.kext first (GP10x); NVIDIA RM (NullMoth NVRM.kext, Turing+)
++    * only if no PascalGPU service was found.  NVK_KMD=pascal|nvrm forces.
++    */
++   const char *kmd = getenv("NVK_KMD");
++   if (kmd == NULL || strcmp(kmd, "nvrm") != 0) {
++      uint32_t found = 0;
++      VkResult result = nvkmd_pascal_enum_pdev(log_obj, debug_flags,
++                                               visitor, arg, &found);
++      if (result != VK_SUCCESS || found > 0 ||
++          (kmd != NULL && strcmp(kmd, "pascal") == 0))
++         return result;
++   }
++#endif
+    return nvkmd_nvrm_enum_pdev(log_obj, debug_flags, visitor, arg);
+ }
+ 

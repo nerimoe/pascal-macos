@@ -1,0 +1,118 @@
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -4930,6 +4930,58 @@
+     pthread_mutex_unlock(&g_fcopy_lock);
+     { static int said; if (said++ < 8) nvlog("vk: fetch copy image %ux%u format %u made (%u in the pool)", w, h, fmt, g_nfcopy); }
+     return e;
++}
++/* Image uploads from system memory go through a buffer in VRAM. The copy engine writes a tiled image line by line and fetches
++   each line of a pitched source in system memory on its own, about 1.6 us a line on a GP108 (PCIe 3.0 x4): 604x617 R8 took
++   1.0 ms, as one block into VRAM and from there 0.2 ms. The pieces belong to the command buffer until it retires; up to 16 MB
++   stay for the next ones. NVMTL_UPLOAD_VIA_VRAM=0: straight from system memory. */
++typedef struct { nvk_buffer buf; int busy; } nvmtl_upvram;
++static nvmtl_upvram *g_upv[32]; static size_t g_upv_kept, g_upv_all; static pthread_mutex_t g_upv_lock = PTHREAD_MUTEX_INITIALIZER;
++static nvk_buffer *nvmtl_upvram_take(nvk_cmdbuf *c, size_t need, size_t *off)
++{
++    enum { PIECE = 4u << 20, ALL = 64u << 20 };
++    need = (need + 255) & ~(size_t)255;
++    if (c->nupv) { nvk_buffer *b = &((nvmtl_upvram *)c->upv[c->nupv - 1])->buf; if (c->upv_off + need <= b->size) { *off = c->upv_off; c->upv_off += need; return b; } }
++    if (c->nupv == sizeof c->upv / sizeof c->upv[0]) return NULL;
++    nvmtl_upvram *e = NULL; const size_t size = need > PIECE ? need : PIECE; int room = 0;
++    pthread_mutex_lock(&g_upv_lock);
++    for (unsigned k = 0; k < sizeof g_upv / sizeof g_upv[0] && !e; k++) if (g_upv[k] && !g_upv[k]->busy && g_upv[k]->buf.size >= need) { e = g_upv[k]; e->busy = 1; }
++    if (!e && g_upv_all + size <= ALL) { room = 1; g_upv_all += size; }
++    pthread_mutex_unlock(&g_upv_lock);
++    if (!e) {
++        if (!room) return NULL;
++        e = (nvmtl_upvram *)calloc(1, sizeof *e);
++        const int bad = !e || nvmtl_vk_buffer_create(size, 0, &e->buf) || e->buf.map || e->buf.sysmem; int kept = 0;
++        pthread_mutex_lock(&g_upv_lock);
++        if (bad) g_upv_all -= size;
++        else { e->busy = 1; if (size == PIECE && g_upv_kept + size <= (16u << 20)) for (unsigned k = 0; k < sizeof g_upv / sizeof g_upv[0] && !kept; k++) if (!g_upv[k]) { g_upv[k] = e; g_upv_kept += size; kept = 1; } if (!kept) e->busy = 2; }   /* 2: goes with its command buffer */
++        pthread_mutex_unlock(&g_upv_lock);
++        if (bad) { if (e) { if (e->buf.buf) nvmtl_vk_buffer_destroy(&e->buf); free(e); } return NULL; }
++    }
++    c->upv[c->nupv++] = e; *off = 0; c->upv_off = need;
++    return &e->buf;
++}
++static void nvmtl_upvram_release(nvk_cmdbuf *c)
++{
++    for (unsigned i = 0; i < c->nupv; i++) {
++        nvmtl_upvram *e = (nvmtl_upvram *)c->upv[i]; const size_t size = e->buf.size; int gone;
++        pthread_mutex_lock(&g_upv_lock); gone = e->busy == 2; if (gone) g_upv_all -= size; else e->busy = 0; pthread_mutex_unlock(&g_upv_lock);
++        if (gone) { nvmtl_vk_buffer_destroy(&e->buf); free(e); }
++    }
++    c->nupv = 0; c->upv_off = 0;
++}
++/* vkCmdCopyBufferToImage of one region whose source, bytes long from r->bufferOffset, is b. The image is in TRANSFER_DST_OPTIMAL. */
++static void nvmtl_cmd_upload(nvk_cmdbuf *c, nvk_buffer *b, nvk_image *img, const VkBufferImageCopy *r, size_t bytes)
++{
++    static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_UPLOAD_VIA_VRAM"); on = !(e && e[0] == '0'); }
++    size_t off = 0; nvk_buffer *v = NULL;
++    if (on && b->map && !b->bar1 && bytes >= 4096 && r->imageExtent.height >= 16 && r->bufferOffset + bytes <= b->size) v = nvmtl_upvram_take(c, bytes, &off);
++    if (!v) { pvkCmdCopyBufferToImage(c->cb, (VkBuffer)b->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, r); return; }
++    VkBufferCopy bc = { r->bufferOffset, off, bytes }; VkBufferImageCopy via = *r; via.bufferOffset = off;
++    pvkCmdCopyBuffer(c->cb, (VkBuffer)b->buf, (VkBuffer)v->buf, 1, &bc);
++    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT };
++    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
++    pvkCmdCopyBufferToImage(c->cb, (VkBuffer)v->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &via);
+ }
+ static void nvmtl_fcopy_release(nvk_cmdbuf *c)
+ {
+@@ -8539,7 +8591,7 @@
+ 
+ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
+ {
+-    nvmtl_fcopy_release(c);
++    nvmtl_fcopy_release(c); nvmtl_upvram_release(c);
+     nvmtl_counter_retire(c);
+     nvmtl_vk_cmd_retire_occlusion(c);
+     if (c->timing_pool) {
+@@ -9580,7 +9632,7 @@
+         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+     pvkCmdPipelineBarrier(c.cb, nvmtl_surfin_ordered_on() ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
+     VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+-    pvkCmdCopyBufferToImage(c.cb, (VkBuffer)hb.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
++    nvmtl_cmd_upload(&c, &hb, img, &bic, (size_t)(img->h - 1) * row_bytes + (size_t)img->w * bpp);
+     VkImageMemoryBarrier toRead = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+@@ -9636,7 +9688,7 @@
+         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+     pvkCmdPipelineBarrier(c->cb, nvmtl_surfin_ordered_on() ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
+     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+-    pvkCmdCopyBufferToImage(c->cb, (VkBuffer)sl->buf.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
++    nvmtl_cmd_upload(c, &sl->buf, img, &bic, tight * (size_t)rows);
+     VkImageMemoryBarrier toRead = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+@@ -9974,7 +10026,7 @@
+     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 }, { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
+-    pvkCmdCopyBufferToImage(c->cb, (VkBuffer)stageb->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
++    nvmtl_cmd_upload(c, stageb, img, &bic, bytes);
+     img_to(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+     if (au) {
+@@ -11280,7 +11332,7 @@
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+     VkBufferImageCopy bic = { off, row_bytes / bpp * bw, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 },
+                               { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
+-    pvkCmdCopyBufferToImage(c->cb, (VkBuffer)b->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
++    nvmtl_cmd_upload(c, b, img, &bic, (size_t)((uint64_t)(rows - 1) * row_bytes + tight));
+     img_to(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+     nvmtl_vk_cmd_barrier(c);
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -139,6 +139,7 @@
+                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
+                  uint8_t db_on; float db_lo, db_hi;
+                  /* surfaces this command buffer drew that the copy queue takes as soon as it finishes, submitted together with it */
++                 void *upv[8]; unsigned nupv; size_t upv_off;   /* VRAM its image uploads go through (nvmtl_cmd_upload) */
+                  unsigned ncq; struct { nvk_image *img; void *vk, *dst; uint32_t row, aspect, seq; } cq[4];
+                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
+                } nvk_cmdbuf;

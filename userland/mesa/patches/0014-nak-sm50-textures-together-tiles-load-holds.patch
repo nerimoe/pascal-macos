@@ -1,0 +1,417 @@
+--- a/src/nouveau/compiler/meson.build	2026-12-08 23:42:28
++++ b/src/nouveau/compiler/meson.build	2026-12-08 23:11:08
+@@ -19,7 +19,9 @@
+   'nak.h',
+   'nak_nir.c',
+   'nak_nir_flatten_loads.c',
++  'nak_nir_hoist_tex.c',
+   'nak_nir_split_address.c',
++  'nak_nir_tile_lanes.c',
+   'nak_nir_merge_bytes.c',
+   'nak_nir_loop_from_zero.c',
+   'nak_nir_lower_cf.c',
+--- a/src/nouveau/compiler/nak/api.rs	2026-12-08 23:42:28
++++ b/src/nouveau/compiler/nak/api.rs	2026-12-08 23:28:26
+@@ -580,12 +580,16 @@
+     pass!(s, legalize);
+     pass!(s, opt_dce);
+     pass!(s, opt_instr_sched_prepass);
++    if std::env::var_os("NAK_NO_HOLD").is_none() {
++        s.hold_load_comps();
++    }
+     {
+         let cap = if nak.sm == 120 { unsafe { nvmtl_raw_budget(nir) } } else { 0 };
+         let guard = NvmtlRaBudgetGuard::new(cap);
+         pass!(s, assign_regs);
+         guard.verify(u32::from(s.info.num_gprs) + sm.hw_reserved_gprs());
+     }
++    s.release_load_comps();
+     pass!(s, lower_par_copies);
+     pass!(s, lower_copy_swap);
+     if nak.sm >= 70 {
+--- a/src/nouveau/compiler/nak/hold_load_comps.rs	1970-01-01 09:00:00
++++ b/src/nouveau/compiler/nak/hold_load_comps.rs	2026-12-08 23:28:26
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: MIT
++
++//! Maxwell and Pascal load 64 or 128 bits, so a vec3 load has a destination
++//! register nobody reads.  Register allocation hands it out again at once, and
++//! whatever is written there then waits for the load, with everything behind
++//! it: three loads of a triangle's corners ran one after the other.  Until
++//! registers are assigned, an OpSrcBar keeps such a register taken up to the
++//! first use of the rest of the load.
++
++use crate::ir::*;
++use rustc_hash::{FxHashMap, FxHashSet};
++
++impl Shader<'_> {
++    pub fn hold_load_comps(&mut self) {
++        if !(50..70).contains(&self.sm.sm()) {
++            return;
++        }
++        for f in &mut self.functions {
++            let mut used: FxHashSet<SSAValue> = Default::default();
++            for b in &f.blocks {
++                for instr in &b.instrs {
++                    used.extend(instr.ssa_uses());
++                }
++            }
++            for b in &mut f.blocks {
++                // For a loaded component that is read: those that are not
++                let mut held: FxHashMap<SSAValue, (usize, Vec<SSAValue>)> = Default::default();
++                let mut done: FxHashSet<usize> = Default::default();
++                let mut out = Vec::with_capacity(b.instrs.len());
++                for (ip, instr) in std::mem::take(&mut b.instrs).into_iter().enumerate() {
++                    for ssa in instr.ssa_uses() {
++                        if let Some((ld, dead)) = held.get(ssa) {
++                            if done.insert(*ld) {
++                                for &d in dead {
++                                    out.push(Instr::new(OpSrcBar { src: d.into() }));
++                                }
++                            }
++                        }
++                    }
++                    if let Op::Ld(ld) = &instr.op {
++                        if let (MemSpace::Global(_), Dst::SSA(dst)) = (ld.access.space, &ld.dst) {
++                            let (live, dead): (Vec<_>, Vec<_>) = dst.iter().copied().partition(|s| used.contains(s));
++                            if !dead.is_empty() {
++                                for l in live {
++                                    held.insert(l, (ip, dead.clone()));
++                                }
++                            }
++                        }
++                    }
++                    out.push(instr);
++                }
++                b.instrs = out;
++            }
++        }
++    }
++
++    pub fn release_load_comps(&mut self) {
++        if !(50..70).contains(&self.sm.sm()) {
++            return;
++        }
++        for f in &mut self.functions {
++            for b in &mut f.blocks {
++                b.instrs.retain(|i| !matches!(i.op, Op::SrcBar(_)));
++            }
++        }
++    }
++}
+--- a/src/nouveau/compiler/nak/lib.rs	2026-12-08 23:42:28
++++ b/src/nouveau/compiler/nak/lib.rs	2026-12-08 23:28:26
+@@ -23,6 +23,7 @@
+ mod opt_lop;
+ mod opt_out;
+ mod opt_prmt;
++mod hold_load_comps;
+ mod opt_shl_add;
+ mod opt_uniform_instrs;
+ mod qmd;
+--- a/src/nouveau/compiler/nak_nir.c	2026-12-08 23:42:28
++++ b/src/nouveau/compiler/nak_nir.c	2026-12-08 23:28:27
+@@ -2514,9 +2514,9 @@
+       OPT(nir, nak_nir_lower_mesh_stages_shared_atomics);
+ 
+    nak_optimize_nir(nir, nak);
++   if (nak->sm >= 50 && nak->sm < 70)
++      OPT(nir, nak_nir_tile_lanes);
+ 
+-
+-
+    const bool raw_pressure = nir->info.stage == MESA_SHADER_COMPUTE &&
+       nak->sm == 120 && getenv("NVMTL_RAW_PRESSURE") &&
+       !strcmp(getenv("NVMTL_RAW_PRESSURE"), "1") &&
+@@ -2585,6 +2585,12 @@
+       }
+    }
+ 
++   /* A read from a three- or four-element array in scratch memory costs a
++    * hundred cycles, choosing between registers two or three instructions. */
++   if (nak->sm >= 50 && nak->sm < 70 && !getenv("NAK_NO_SMALL_ARRAYS") &&
++       OPT(nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, 4))
++      nak_optimize_nir(nir, nak);
++
+    if (nir_shader_has_local_variables(nir)) {
+       OPT(nir, nir_lower_vars_to_explicit_types, nir_var_function_temp,
+           glsl_get_natural_size_align_bytes);
+@@ -2647,6 +2653,8 @@
+       }
+       /* Loop bodies that were branches before */
+       if (flat && !raw_pressure && !getenv("NAK_NO_PUNROLL_FLAT") && OPT(nir, nak_cg_punroll, nak->sm))
++         nak_optimize_nir(nir, nak);
++      if (!getenv("NAK_NO_HOIST_TEX") && OPT(nir, nak_nir_hoist_tex))
+          nak_optimize_nir(nir, nak);
+    }
+ 
+--- a/src/nouveau/compiler/nak_nir_hoist_tex.c	1970-01-01 09:00:00
++++ b/src/nouveau/compiler/nak_nir_hoist_tex.c	2026-12-08 23:09:13
+@@ -0,0 +1,158 @@
++/*
++ * Issues texture reads together when only small ALU ifs separate them.
++ *
++ * NVK corrects sRGB point samples with an if after every sample.  It is almost
++ * never taken, but it ends the block, so each sample of a filter kernel waited
++ * for the one before it: a few hundred cycles each, and the whole run time on a
++ * GPU whose register file holds too few warps to cover them.  A block after an
++ * if without side effects runs whenever the block before it runs, so the
++ * samples move up there, with what they need to compute their coordinates.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "nak_private.h"
++
++/* Components of texture results that may be live at once because of this pass */
++#define MAX_COMPONENTS 36
++#define MAX_DEPTH 24
++
++static bool
++alu_only(struct exec_list *list)
++{
++   if (!exec_list_is_singular(list))
++      return false;
++   nir_foreach_instr(instr, exec_node_data(nir_block, exec_list_get_head(list), cf_node.node))
++      if (instr->type != nir_instr_type_alu &&
++          instr->type != nir_instr_type_load_const &&
++          instr->type != nir_instr_type_undef)
++         return false;
++   return true;
++}
++
++static nir_block *
++block_above(nir_block *block)
++{
++   nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
++   if (!prev || prev->type != nir_cf_node_if)
++      return NULL;
++   nir_if *nif = nir_cf_node_as_if(prev);
++   if (!alu_only(&nif->then_list) || !alu_only(&nif->else_list))
++      return NULL;
++   return nir_cf_node_as_block(nir_cf_node_prev(prev));
++}
++
++static bool
++is_read(const nir_instr *instr)
++{
++   return instr->type == nir_instr_type_tex &&
++          nir_instr_as_tex((nir_instr *)instr)->op != nir_texop_txs;
++}
++
++/* Components read by the nearest block above that reads textures */
++static unsigned
++components_above(nir_block *block)
++{
++   unsigned n = 0;
++   while (n == 0 && (block = block_above(block)))
++      nir_foreach_instr(instr, block)
++         if (is_read(instr))
++            n += nir_instr_as_tex(instr)->def.num_components;
++   return n;
++}
++
++struct move {
++   nir_block *from;
++   unsigned depth;
++   bool apply;
++};
++
++static bool move_instr(nir_instr *instr, struct move *m);
++
++static bool
++move_src(nir_src *src, void *data)
++{
++   struct move *m = data;
++   nir_instr *def = nir_def_instr(src->ssa);
++   return def->block != m->from || move_instr(def, m);
++}
++
++/* With apply false, says whether instr and what it needs can move up. */
++static bool
++move_instr(nir_instr *instr, struct move *m)
++{
++   if (!m->apply && instr->pass_flags)
++      return true;
++   if (m->depth >= MAX_DEPTH)
++      return false;
++   switch (instr->type) {
++   case nir_instr_type_alu:
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++   case nir_instr_type_tex:
++      break;
++   case nir_instr_type_intrinsic:
++      if (!nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr)))
++         return false;
++      break;
++   default:
++      return false;
++   }
++   m->depth++;
++   const bool ok = nir_foreach_src(instr, move_src, m);
++   m->depth--;
++   instr->pass_flags = ok;
++   if (ok && m->apply)
++      nir_instr_move(nir_after_block(block_above(m->from)), instr);
++   return ok;
++}
++
++static bool
++hoist_block(nir_block *block)
++{
++   bool progress = false;
++   unsigned live = components_above(block);
++   if (live == 0)
++      return false;
++
++   nir_foreach_instr(instr, block)
++      instr->pass_flags = 0;
++   nir_foreach_instr_safe(instr, block) {
++      if (instr->type == nir_instr_type_intrinsic &&
++          !(nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].flags &
++            NIR_INTRINSIC_CAN_ELIMINATE))
++         break;
++      if (instr->type == nir_instr_type_jump || instr->type == nir_instr_type_call)
++         break;
++      if (!is_read(instr))
++         continue;
++      const unsigned n = nir_instr_as_tex(instr)->def.num_components;
++      if (live + n > MAX_COMPONENTS)
++         break;
++      struct move m = { .from = block };
++      if (!move_instr(instr, &m))
++         continue;
++      m.apply = true;
++      move_instr(instr, &m);
++      live += n;
++      progress = true;
++   }
++   return progress;
++}
++
++bool
++nak_nir_hoist_tex(nir_shader *nir)
++{
++   bool progress = false;
++
++   nir_foreach_function_impl(impl, nir) {
++      bool impl_progress = false, again;
++      do {
++         again = false;
++         nir_foreach_block(block, impl)
++            again |= hoist_block(block);
++         impl_progress |= again;
++      } while (again);
++      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
++   }
++   return progress;
++}
+--- a/src/nouveau/compiler/nak_nir_tile_lanes.c	1970-01-01 09:00:00
++++ b/src/nouveau/compiler/nak_nir_tile_lanes.c	2026-12-08 23:11:08
+@@ -0,0 +1,95 @@
++/*
++ * Lets each warp of an image-processing kernel cover an 8x4 tile.
++ *
++ * The hardware numbers the lanes of a workgroup row by row, so a warp of a 32x32
++ * workgroup is a 32x1 strip.  Images are stored in 64x8 byte tiles made of
++ * 16x2 byte sectors: a strip touches half of every sector and spreads a
++ * bilinear quad over twice as many of them.  No API promises which lane runs
++ * which invocation, so the invocation IDs are permuted among four neighbouring
++ * strips.  Shaders that can see the mapping (subgroup or quad operations)
++ * are left alone.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "nak_private.h"
++#include "nir_builder.h"
++
++static bool
++is_tiled_dim(enum glsl_sampler_dim dim)
++{
++   return dim == GLSL_SAMPLER_DIM_2D || dim == GLSL_SAMPLER_DIM_3D ||
++          dim == GLSL_SAMPLER_DIM_CUBE || dim == GLSL_SAMPLER_DIM_RECT;
++}
++
++static bool
++wants_tiles(nir_shader *nir)
++{
++   bool images = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_tex) {
++               nir_tex_instr *tex = nir_instr_as_tex(instr);
++               if (nir_tex_instr_has_implicit_derivative(tex))
++                  return false;
++               images |= is_tiled_dim(tex->sampler_dim) && tex->op != nir_texop_txs;
++            } else if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) ||
++                   nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP) ||
++                   intr->intrinsic == nir_intrinsic_load_subgroup_invocation ||
++                   intr->intrinsic == nir_intrinsic_load_subgroup_id ||
++                   intr->intrinsic == nir_intrinsic_load_local_invocation_index)
++                  return false;
++               if (nir_intrinsic_has_image_dim(intr))
++                  images |= is_tiled_dim(nir_intrinsic_image_dim(intr));
++            }
++         }
++      }
++   }
++   return images;
++}
++
++static bool
++tile_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_local_invocation_id)
++      return false;
++   const bool quads = *(const int *)data == 2;
++
++   b->cursor = nir_after_instr(&intr->instr);
++   nir_def *x = nir_channel(b, &intr->def, 0);
++   nir_def *y = nir_channel(b, &intr->def, 1);
++   nir_def *strip = nir_ishl_imm(b, nir_iand_imm(b, y, 3), 3);
++   nir_def *tx, *ty;
++   if (quads) {
++      /* lanes 4q..4q+3 are a 2x2 quad, the quads 4x2 */
++      tx = nir_ior(b, nir_iand_imm(b, x, 1), nir_iand_imm(b, nir_ushr_imm(b, x, 1), 6));
++      ty = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, x, 1), 1),
++                   nir_iand_imm(b, nir_ushr_imm(b, x, 3), 2));
++   } else {
++      tx = nir_iand_imm(b, x, 7);
++      ty = nir_iand_imm(b, nir_ushr_imm(b, x, 3), 3);
++   }
++   nir_def *id = nir_vec3(b,
++      nir_ior(b, nir_ior(b, nir_iand_imm(b, x, ~31), strip), tx),
++      nir_ior(b, nir_iand_imm(b, y, ~3), ty),
++      nir_channel(b, &intr->def, 2));
++   nir_def_rewrite_uses_after(&intr->def, id);
++   return true;
++}
++
++bool
++nak_nir_tile_lanes(nir_shader *nir)
++{
++   const char *e = getenv("NAK_TILE_LANES");
++   int mode = e ? atoi(e) : 2;
++
++   if (!mode || nir->info.stage != MESA_SHADER_COMPUTE ||
++       nir->info.workgroup_size_variable ||
++       nir->info.workgroup_size[0] % 32 || nir->info.workgroup_size[1] % 4 ||
++       !wants_tiles(nir))
++      return false;
++
++   return nir_shader_intrinsics_pass(nir, tile_id, nir_metadata_control_flow, &mode);
++}
+--- a/src/nouveau/compiler/nak_private.h	2026-12-08 23:42:28
++++ b/src/nouveau/compiler/nak_private.h	2026-12-08 23:11:08
+@@ -201,6 +201,8 @@
+ })
+ 
+ bool nak_nir_flatten_loads(nir_shader *nir);
++bool nak_nir_hoist_tex(nir_shader *nir);
++bool nak_nir_tile_lanes(nir_shader *nir);
+ bool nak_nir_split_address(nir_shader *nir);
+ bool nak_nir_share_addresses(nir_shader *nir);
+ bool nak_nir_merge_bytes(nir_shader *nir);

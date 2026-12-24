@@ -1,0 +1,302 @@
+From: neri <neri@local>
+Subject: [PATCH] nvk: decode GP108 RGBA8/BGRA8 sRGB point reads in the shader
+
+The native NVIDIA 580 path and NVK return the same coarse sRGB values on
+this MX250. Use a UNORM TIC alias of the same storage and Mesa's existing
+EOTF for float32 fetches and nearest-only samples. Carry the alias, output
+channel mask and point-sampler flag in the sampled-image descriptor.
+
+Keep filtered samples on the original hardware descriptor: applying the
+EOTF after filtering would change the filtering color space. Custom border
+colors, sparse/shadow operations, gathers, other formats and other chips
+retain their previous path. No firmware or kernel changes.
+
+Local patch only. Baseline: captured Mesa through patches 0001-0006.
+---
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
+index 7018117..46d5113 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c
+@@ -163,6 +163,10 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
+             di = 0;
+          }
+          desc[plane].image_index = di;
++         if (di) {
++            desc[plane].srgb = view->planes[plane].linear.desc_index |
++               (view->planes[plane].srgb_mask << NVK_IMAGE_SRGB_MASK_SHIFT);
++         }
+       }
+    }
+ 
+@@ -186,6 +190,8 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
+          uint8_t sampler_plane = MIN2(plane, sampler->plane_count - 1);
+          assert(sampler->planes[sampler_plane].desc_index < (1 << 12));
+          desc[plane].sampler_index = sampler->planes[sampler_plane].desc_index;
++         if (sampler->point_sample)
++            desc[plane].srgb |= NVK_SAMPLER_POINT_BIT;
+       }
+    }
+ }
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set_layout.c b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+index aa319f8..1daeba0 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+@@ -394,6 +394,7 @@ nvk_CreateDescriptorSetLayout(VkDevice device,
+          assert(sampler->planes[0].desc_index < (1 << 12));
+          struct nvk_sampled_image_descriptor desc = {
+             .sampler_index = sampler->planes[0].desc_index,
++            .srgb = sampler->point_sample ? NVK_SAMPLER_POINT_BIT : 0,
+          };
+          memcpy(sampler_desc_data + layout->binding[b].offset,
+                 &desc, sizeof(desc));
+diff --git a/src/nouveau/vulkan/nvk_descriptor_types.h b/src/nouveau/vulkan/nvk_descriptor_types.h
+index 8b6af57..f465a04 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_types.h
++++ b/src/nouveau/vulkan/nvk_descriptor_types.h
+@@ -14,6 +14,9 @@
+ 
+ #define NVK_IMAGE_DESCRIPTOR_IMAGE_INDEX_MASK   0x000fffff
+ #define NVK_IMAGE_DESCRIPTOR_SAMPLER_INDEX_MASK 0xfff00000
++#define NVK_IMAGE_SRGB_MASK_SHIFT 20
++#define NVK_IMAGE_SRGB_MASK (0xfu << NVK_IMAGE_SRGB_MASK_SHIFT)
++#define NVK_SAMPLER_POINT_BIT (1u << 24)
+ 
+ /** Hardware(ish) descriptor type used for images and buffer views.
+  *
+@@ -42,9 +45,11 @@ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct nvk_sampled_image_descriptor {
+    unsigned image_index:20;
+    unsigned sampler_index:12;
++   /* GP108: linear alias index, post-swizzle decode mask, point sampler bit. */
++   uint32_t srgb;
+ };
+ PRAGMA_DIAGNOSTIC_POP
+-static_assert(sizeof(struct nvk_sampled_image_descriptor) == 4,
++static_assert(sizeof(struct nvk_sampled_image_descriptor) == 8,
+               "nvk_sampled_image_descriptor has no holes");
+ 
+ PRAGMA_DIAGNOSTIC_PUSH
+diff --git a/src/nouveau/vulkan/nvk_image_view.c b/src/nouveau/vulkan/nvk_image_view.c
+index 34d202f..63b9453 100644
+--- a/src/nouveau/vulkan/nvk_image_view.c
++++ b/src/nouveau/vulkan/nvk_image_view.c
+@@ -187,6 +187,19 @@ nvk_image_view_init_no_alloc(struct nvk_device *dev,
+          view->planes[view_plane].sampled.desc.desc =
+             nil_image_view_descriptor(&pdev->info, &nil_image,
+                                       &nil_view, base_addr);
++         if (pdev->info.chipset == 0x138 &&
++             (p_format == PIPE_FORMAT_R8G8B8A8_SRGB ||
++              p_format == PIPE_FORMAT_B8G8R8A8_SRGB)) {
++            nil_view.format = nil_format(util_format_linear(p_format));
++            view->planes[view_plane].linear.desc.desc =
++               nil_image_view_descriptor(&pdev->info, &nil_image,
++                                         &nil_view, base_addr);
++            nil_view.format = nil_format(p_format);
++            for (unsigned c = 0; c < 4; c++) {
++               if (nil_view.swizzle[c] <= PIPE_SWIZZLE_Z)
++                  view->planes[view_plane].srgb_mask |= 1u << c;
++            }
++         }
+       }
+ 
+       if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+@@ -269,6 +282,26 @@ nvk_image_view_init(struct nvk_device *dev,
+          }
+ 
+          view->planes[view_plane].sampled.desc_index = desc_index;
++         if (view->planes[view_plane].srgb_mask) {
++            assert(view->plane_count == 1);
++            const struct nil_descriptor linear =
++               view->planes[view_plane].linear.desc.desc;
++            uint32_t linear_index = cap.single_plane.linear_desc_index;
++            if (cap_info != NULL) {
++               result = nvk_descriptor_table_insert(dev, &dev->images,
++                                                    linear_index,
++                                                    &linear, sizeof(linear));
++            } else {
++               result = nvk_descriptor_table_add(dev, &dev->images,
++                                                 &linear, sizeof(linear),
++                                                 &linear_index);
++            }
++            if (result != VK_SUCCESS) {
++               nvk_image_view_finish(dev, view);
++               return result;
++            }
++            view->planes[view_plane].linear.desc_index = linear_index;
++         }
+       }
+ 
+       if (pdev->info.cls_eng3d >= MAXWELL_A &&
+@@ -314,6 +347,7 @@ nvk_image_view_finish(struct nvk_device *dev,
+ {
+    for (uint8_t plane = 0; plane < view->plane_count; plane++) {
+       nvk_image_view_descriptor_finish(dev, &view->planes[plane].sampled);
++      nvk_image_view_descriptor_finish(dev, &view->planes[plane].linear);
+       nvk_image_view_descriptor_finish(dev, &view->planes[plane].storage);
+    }
+ 
+@@ -374,6 +408,7 @@ nvk_GetImageViewOpaqueCaptureDescriptorDataEXT(
+    if (view->plane_count == 1) {
+       cap.single_plane.sampled_desc_index = view->planes[0].sampled.desc_index;
+       cap.single_plane.storage_desc_index = view->planes[0].storage.desc_index;
++      cap.single_plane.linear_desc_index = view->planes[0].linear.desc_index;
+    } else {
+       for (uint8_t p = 0; p < view->plane_count; p++) {
+          cap.ycbcr.planes[p].desc_index = view->planes[p].sampled.desc_index;
+@@ -403,8 +438,8 @@ nvk_GetImageViewHandleNVX(VkDevice _device,
+       desc.image_index = view->planes[0].storage.desc_index;
+       memcpy(&handle, &desc, sizeof(uint32_t));
+    } else {
+-      struct nvk_sampled_image_descriptor desc;
+-      STATIC_ASSERT(sizeof(desc) == sizeof(handle));
++      struct nvk_sampled_image_descriptor desc = {};
++      STATIC_ASSERT(offsetof(struct nvk_sampled_image_descriptor, srgb) == sizeof(handle));
+ 
+       desc.image_index = view->planes[0].sampled.desc_index;
+       if (pInfo->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+diff --git a/src/nouveau/vulkan/nvk_image_view.h b/src/nouveau/vulkan/nvk_image_view.h
+index 3ed68a1..95bfa63 100644
+--- a/src/nouveau/vulkan/nvk_image_view.h
++++ b/src/nouveau/vulkan/nvk_image_view.h
+@@ -33,6 +33,8 @@ struct nvk_image_view {
+       nil_sample_layout sample_layout;
+ 
+       struct nvk_image_view_descriptor sampled;
++      struct nvk_image_view_descriptor linear;
++      uint8_t srgb_mask;
+       struct nvk_image_view_descriptor storage;
+    } planes[NVK_MAX_IMAGE_PLANES];
+ };
+@@ -45,6 +47,7 @@ struct nvk_image_view_capture {
+       struct {
+          uint32_t sampled_desc_index;
+          uint32_t storage_desc_index;
++         uint32_t linear_desc_index;
+       } single_plane;
+ 
+       struct {
+diff --git a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+index 201d565..cf24c0e 100644
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -11,6 +11,7 @@
+ 
+ #include "nir_builder.h"
+ #include "nir_deref.h"
++#include "nir_format_convert.h"
+ 
+ #include "clb097.h"
+ #include "clc397.h"
+@@ -1318,6 +1319,28 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+    nir_def *texture_desc =
+          load_resource_deref_desc(b, 1, 32, texture, plane_offset_B, ctx);
+ 
++   const bool srgb_point_op = tex->op == nir_texop_tex ||
++                             tex->op == nir_texop_txb ||
++                             tex->op == nir_texop_txl ||
++                             tex->op == nir_texop_txd;
++   const bool srgb_fetch_op = tex->op == nir_texop_txf ||
++                             tex->op == nir_texop_txf_ms;
++   const bool srgb_candidate = ctx->dev_info->chipset == 0x138 &&
++      tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
++      !tex->is_shadow && !tex->is_sparse && tex->def.bit_size == 32 &&
++      tex->def.num_components == 4 &&
++      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
++      (srgb_point_op || srgb_fetch_op);
++   nir_def *srgb = NULL, *point = NULL;
++   if (srgb_candidate) {
++      srgb = load_resource_deref_desc(b, 1, 32, texture,
++         plane_offset_B + offsetof(struct nvk_sampled_image_descriptor, srgb), ctx);
++      if (srgb_point_op && sampler != NULL) {
++         point = texture == sampler ? srgb : load_resource_deref_desc(b, 1, 32,
++            sampler, plane_offset_B + offsetof(struct nvk_sampled_image_descriptor, srgb), ctx);
++      }
++   }
++
+    nir_def *combined_handle;
+ 
+    if (!nir_tex_instr_need_sampler(tex)) {
+@@ -1349,8 +1372,45 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+       }
+    }
+ 
++   nir_def *decode = NULL;
++   if (srgb_candidate) {
++      decode = nir_ine_imm(b, nir_iand_imm(b, srgb, NVK_IMAGE_SRGB_MASK), 0);
++      if (srgb_point_op) {
++         nir_def *is_point = point ?
++            nir_ine_imm(b, nir_iand_imm(b, point, NVK_SAMPLER_POINT_BIT), 0) :
++            nir_imm_false(b);
++         decode = nir_iand(b, decode, is_point);
++      }
++      nir_def *linear_handle = nir_ior(b,
++         nir_iand_imm(b, combined_handle, NVK_IMAGE_DESCRIPTOR_SAMPLER_INDEX_MASK),
++         nir_iand_imm(b, srgb, NVK_IMAGE_DESCRIPTOR_IMAGE_INDEX_MASK));
++      combined_handle = nir_bcsel(b, decode, linear_handle, combined_handle);
++   }
+    nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, combined_handle);
+ 
++   if (srgb_candidate) {
++      /* shortcut: filtered samples retain hardware precision; decode must precede filtering. */
++      b->cursor = nir_after_instr(&tex->instr);
++      /* Preserve existing uses before adding uses across new control-flow blocks. */
++      nir_def *replacement = nir_undef(b, 4, 32);
++      nir_def_rewrite_uses(&tex->def, replacement);
++      nir_push_if(b, decode);
++      nir_def *linear = nir_format_srgb_to_linear(b, &tex->def);
++      nir_def *components[4];
++      for (unsigned c = 0; c < 4; c++) {
++         nir_def *convert = nir_ine_imm(b,
++            nir_iand_imm(b, srgb, 1u << (NVK_IMAGE_SRGB_MASK_SHIFT + c)), 0);
++         components[c] = nir_bcsel(b, convert, nir_channel(b, linear, c),
++                                  nir_channel(b, &tex->def, c));
++      }
++      nir_def *result = nir_vec(b, components, 4);
++      nir_push_else(b, NULL);
++      nir_pop_if(b, NULL);
++      result = nir_if_phi(b, result, &tex->def);
++      nir_def_rewrite_uses(replacement, result);
++      nir_instr_remove(nir_def_instr(replacement));
++   }
++
+    return true;
+ }
+ 
+@@ -1635,7 +1695,7 @@ nvk_nir_lower_descriptors(nir_shader *nir,
+ 
+    bool pass_lower_descriptors =
+       nir_shader_instructions_pass(nir, try_lower_descriptors_instr,
+-                                   nir_metadata_control_flow,
++                                   nir_metadata_none,
+                                    (void *)&ctx);
+    bool pass_lower_ssbo =
+       nir_shader_instructions_pass(nir, lower_ssbo_descriptor_instr,
+diff --git a/src/nouveau/vulkan/nvk_sampler.c b/src/nouveau/vulkan/nvk_sampler.c
+index 32f7f9b..50329ce 100644
+--- a/src/nouveau/vulkan/nvk_sampler.c
++++ b/src/nouveau/vulkan/nvk_sampler.c
+@@ -331,6 +331,12 @@ nvk_CreateSampler(VkDevice device,
+ 
+    struct vk_sampler_state state;
+    vk_sampler_state_init(&state, pCreateInfo);
++   sampler->point_sample = state.mag_filter == VK_FILTER_NEAREST &&
++                           state.min_filter == VK_FILTER_NEAREST &&
++                           state.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
++                           !state.anisotropy_enable && !state.compare_enable &&
++                           !state.has_ycbcr_conversion &&
++                           state.border_color <= VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+ 
+    {
+       sampler->plane_count = 1;
+diff --git a/src/nouveau/vulkan/nvk_sampler.h b/src/nouveau/vulkan/nvk_sampler.h
+index 7d99e9a..6d4ad6e 100644
+--- a/src/nouveau/vulkan/nvk_sampler.h
++++ b/src/nouveau/vulkan/nvk_sampler.h
+@@ -21,6 +21,7 @@ struct nvk_sampler {
+    struct vk_sampler vk;
+ 
+    uint8_t plane_count;
++   bool point_sample;
+ 
+    struct {
+       uint32_t desc_index;

@@ -1,0 +1,531 @@
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 17e94f0..f6119b2 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -1015,10 +1015,19 @@ static BOOL nvmtl_unroll_module_p(void *module, const char *why, const char *pip
+     return nvmtl_air_text_made(ll);
+ }
+ 
++/* rangeOfString: compares by locale-independent equivalence, character by character: seconds on one MPS module's text.
++   Text that is plain ASCII (one byte per character) is searched as bytes; anything else takes Foundation's path. */
++static NSRange nvmtl_find_bytes(NSString *ll, const char *u, size_t un, NSString *key) {
++    if (!u || un != ll.length) return [ll rangeOfString:key];
++    const char *k = key.UTF8String; const size_t kn = strlen(k);
++    const char *at = memmem(u, un, k, kn);
++    return at ? NSMakeRange((NSUInteger)(at - u), kn) : NSMakeRange(NSNotFound, 0);
++}
+ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
++    const char *u = ll.UTF8String; const size_t un = u ? strlen(u) : 0;
+     for (NSString *s in @[ @"vertex", @"fragment", @"kernel", @"mesh", @"object" ]) {
+         NSString *key = [NSString stringWithFormat:@"!air.%@ = !{!", s];
+-        NSRange k = [ll rangeOfString:key];
++        NSRange k = nvmtl_find_bytes(ll, u, un, key);
+         if (k.location == NSNotFound) continue;
+         NSRange rest = NSMakeRange(NSMaxRange(k), ll.length - NSMaxRange(k));
+         NSRange end = [ll rangeOfString:@"}" options:0 range:rest];
+@@ -1027,7 +1036,7 @@ static BOOL nvmtl_entry_of(NSString *ll, NSString **name, NSString **stage) {
+         NSRange nc = [node rangeOfString:@","];
+         if (nc.location != NSNotFound) node = [node substringToIndex:nc.location];
+         NSString *decl = [NSString stringWithFormat:@"\n!%@ = !{", node];
+-        NSRange d = [ll rangeOfString:decl];
++        NSRange d = nvmtl_find_bytes(ll, u, un, decl);
+         if (d.location == NSNotFound) continue;
+         NSRange nl = [ll rangeOfString:@"\n" options:0 range:NSMakeRange(NSMaxRange(d), ll.length - NSMaxRange(d))];
+         const NSUInteger stop = (nl.location == NSNotFound) ? ll.length : nl.location;
+@@ -1758,46 +1767,60 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
+     nvlog("function constants: %lu specialised constant(s) folded into their program-scope variables", (unsigned long)folded.count);
+     return [out componentsJoinedByString:@"\n"];
+ }
+-// The unroller skips loops that still call inlinable functions (llama.cpp's mat-vec row loops call a
+-// dot-product helper), so inline first.
+-#define NVMTL_FC_UNROLL_PIPELINE "cgscc(inline),function(early-cse,simplifycfg,sroa,loop(loop-rotate),indvars,loop-unroll<O3>,sroa,simplifycfg,early-cse)"
++// globalopt runs the module's static initializers (function constants are literals by now), so branches they decide go
++// away. The unroller skips loops that still call inlinable functions (llama.cpp's mat-vec row loops call a dot-product
++// helper), so inline first.
++#define NVMTL_FC_UNROLL_PIPELINE "globalopt,ipsccp,cgscc(inline),function(sroa,early-cse,sccp,simplifycfg,loop(loop-rotate),indvars,loop-unroll<O3>,sroa,sccp,simplifycfg,early-cse),globaldce"
+ 
+-// Function constants first, then the loops they bound are unrolled and the pointer arrays scalar-replaced.
+-static NSData *nvmtl_translate_fc_unrolled(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
+-                                           const uint8_t *const *payloads, size_t n)
++// The module with its function constants fixed, its helpers (linked functions included) inlined and its local objects
++// taken apart by LLVM. nil when LLVM is not available or refuses the text.
++static NSString *nvmtl_llvm_specialized(NSString *ll, const uint32_t *idx, const uint32_t *sizes,
++                                        const uint8_t *const *payloads, size_t n, const char *what)
+ {
+-    if (!xlate_specfc || !xlate || !nvmtl_bitcode_reader_ready() || !nvLLVMParseIRInContext || !nvLLVMRunPasses) return nil;
+-    if (!nvmtl_ll_has_pointer_array(ll.UTF8String)) return nil;
++    if (!ll.length || !nvmtl_xlate_ready() || !xlate_specfc || !nvmtl_bitcode_reader_ready() || !nvLLVMParseIRInContext || !nvLLVMRunPasses) return nil;
+     uint8_t *sp = NULL; size_t sp_len = 0; char e[512] = {0};
+     if (xlate_specfc(ll.UTF8String, idx, sizes, payloads, n, &sp, &sp_len, e, sizeof e) != 0) {
+         nvlog("function constants: specialization for unrolling FAILED: %s", e); return nil; }
+     NSString *spec = [[NSString alloc] initWithBytes:sp length:sp_len encoding:NSUTF8StringEncoding];
+     if (xlate_free) xlate_free(sp, sp_len);
+     NSData *folded = [nvmtl_fold_fc_globals(spec ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+-    void *context = nvLLVMContextCreate(); NSData *spv = nil; void *module = NULL; char *msg = NULL;
++    void *context = nvLLVMContextCreate(); NSString *result = nil; void *module = NULL; char *msg = NULL;
+     nvLLVMContextSetDiagnosticHandler(context, nvmtl_llvm_diagnostic, NULL);
+     void *buffer = folded.length ? nvLLVMCreateMemoryBufferWithMemoryRangeCopy(folded.bytes, folded.length, "nvmtl-fc") : NULL;
+     if (buffer && !nvLLVMParseIRInContext(context, buffer, &module, &msg) && module) {   // takes the buffer
+-        if (nvmtl_unroll_module_p(module, "function-constant pointer array", NVMTL_FC_UNROLL_PIPELINE)) {
++        if (nvmtl_unroll_module_p(module, what, NVMTL_FC_UNROLL_PIPELINE)) {
+             char *text = nvLLVMPrintModuleToString(module);
+-            if (text && nvmtl_ll_has_pointer_array(text)) nvlog("function constants: a pointer array survived unrolling");
+-            if (text && getenv("NVMTL_DUMP_UNROLL")) {
++            if (text) { result = @(text); nvLLVMDisposeMessage(text); }
++            if (result && getenv("NVMTL_DUMP_UNROLL")) {
+                 NSString *d = [NSString stringWithFormat:@"/tmp/nvmtl-unroll-%d-%u.ll", getpid(), (unsigned)arc4random()];
+-                [@(text) writeToFile:d atomically:NO encoding:NSUTF8StringEncoding error:nil];
++                [result writeToFile:d atomically:NO encoding:NSUTF8StringEncoding error:nil];
+                 nvlog("function constants: unrolled AIR written to %s", d.UTF8String); }
+-            uint8_t *out = NULL; size_t out_len = 0; char te[512] = {0};
+-            if (text && xlate(text, stage.UTF8String, &out, &out_len, te, sizeof te) == 0) {
+-                spv = [NSData dataWithBytes:out length:out_len];
+-                if (xlate_free) xlate_free(out, out_len);
+-            } else nvlog("function constants: unrolled translation FAILED: %s", te);
+-            if (text) nvLLVMDisposeMessage(text);
+         }
+     } else nvlog("function constants: specialized AIR does not parse: %s", msg ? msg : "?");
+     if (msg) nvLLVMDisposeMessage(msg);
+     if (module) nvLLVMDisposeModule(module);
+     nvLLVMContextDispose(context);
++    return result;
++}
++// Function constants first, then the loops they bound are unrolled and the pointer arrays scalar-replaced.
++static NSData *nvmtl_translate_llvm_specialized(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
++                                                const uint8_t *const *payloads, size_t n, const char *what)
++{
++    NSString *text = nvmtl_llvm_specialized(ll, idx, sizes, payloads, n, what);
++    if (!text) return nil;
++    if (nvmtl_ll_has_pointer_array(text.UTF8String)) nvlog("function constants: a pointer array survived unrolling");
++    uint8_t *out = NULL; size_t out_len = 0; char te[512] = {0};
++    if (xlate(text.UTF8String, stage.UTF8String, &out, &out_len, te, sizeof te) != 0) { nvlog("function constants: unrolled translation FAILED: %s", te); return nil; }
++    NSData *spv = [NSData dataWithBytes:out length:out_len];
++    if (xlate_free) xlate_free(out, out_len);
+     return spv;
+ }
++static NSData *nvmtl_translate_fc_unrolled(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
++                                           const uint8_t *const *payloads, size_t n)
++{
++    return nvmtl_ll_has_pointer_array(ll.UTF8String)
++        ? nvmtl_translate_llvm_specialized(ll, stage, idx, sizes, payloads, n, "function-constant pointer array") : nil;
++}
+ // Set by a caller that defers a function needing linked visible functions to pipeline creation. On that path a
+ // first specialization that stops at an unlinked call is expected, and logging it as a failure put a false
+ // failure in every report from a Mac drawing the system's icons. Everywhere else the line stays a failure,
+@@ -1908,7 +1931,11 @@ static BOOL nvmtl_fc_spec_module(NSString *ll, NSString *stage, NSData **module,
+     if (xlate_fc(ll.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e) != 0) {
+         if (g_fc_expect_link && nvmtl_needs_visible_link(ll, @(e)))
+             nvlog("function constants: this function calls linked visible functions; it is specialized when its pipeline is created");
+-        else nvlog("function constants: re-translate FAILED: %s", e);
++        else {
++            NSData *again = nvmtl_translate_llvm_specialized(ll, stage, idx, sizes, payloads, n, "refused module");
++            if (again) { nvlog("function constants: translated after LLVM inlined it (as written: %s)", e); return again; }
++            nvlog("function constants: re-translate FAILED: %s", e);
++        }
+         // NVMTL_FC_FAIL_DUMP=<dir>: keep the refused module (AIR text, stage, constant values, error) so the refusal can be
+         // replayed offline against the translator; nothing is written unless the variable is set.
+         nvmtl_fc_dump(getenv("NVMTL_FC_FAIL_DUMP"), ll, stage, idx, sizes, payloads, n, e);
+@@ -2273,6 +2300,36 @@ static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *st
+     return result;
+ }
+ 
++static NSString *nvmtl_llvm_specialized_cached(NSString *ll, const uint32_t *idx, const uint32_t *sizes,
++                                               const uint8_t *const *payloads, size_t n)
++{
++    NSData *air = [ll dataUsingEncoding:NSUTF8StringEncoding];
++    if (!air) return nil;
++    NSMutableArray *rows = [NSMutableArray arrayWithCapacity:n];   // the caller walks a dictionary: the order is not stable
++    for (size_t k = 0; k < n; k++) {
++        NSMutableData *r = [NSMutableData dataWithBytes:&idx[k] length:4];
++        [r appendBytes:&sizes[k] length:4]; [r appendBytes:payloads[k] length:sizes[k]]; [rows addObject:r];
++    }
++    [rows sortUsingComparator:^NSComparisonResult(NSData *a, NSData *b) {
++        uint32_t x, y; memcpy(&x, a.bytes, 4); memcpy(&y, b.bytes, 4); return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame; }];
++    NSMutableData *key = [NSMutableData dataWithBytes:NVMTL_FC_UNROLL_PIPELINE length:sizeof NVMTL_FC_UNROLL_PIPELINE];
++    uint64_t size = air.length; [key appendBytes:&size length:sizeof size]; [key appendData:air];
++    for (NSData *r in rows) [key appendData:r];
++    NSString *path = nvmtl_spvcache_path(key, @"lo1");
++    NSData *hit = nvmtl_cache_read(path);
++    static const char end[] = "\n; nvmtl-end\n";   // a file cut short has no end mark
++    if (hit.length > sizeof end && !memcmp((const char *)hit.bytes + hit.length - (sizeof end - 1), end, sizeof end - 1)) {
++        NSString *t = [[NSString alloc] initWithData:hit encoding:NSUTF8StringEncoding];
++        if (t) { nvmtl_cache_touch(path); return t; }
++    }
++    NSString *text = nvmtl_llvm_specialized(ll, idx, sizes, payloads, n, "linked kernel");
++    if (!text) return nil;
++    text = [text stringByAppendingString:@(end)];
++    NSData *stored = [text dataUsingEncoding:NSUTF8StringEncoding];
++    if (path && stored) nvmtl_cache_io(^{ (void)nvmtl_cache_write(path, stored); });
++    return text;
++}
++
+ NSDictionary *nvmtl_function_reflection(NVMTLFunction *function)
+ {
+     if (!function) return nil;
+@@ -3434,7 +3491,18 @@ static id nvmtl_link_failure_key(NVMTLFunction *fn, NSDictionary *mods, NSArray
+         }
+     }
+     NSString *te = nil;
+-    NSData *spv = nvmtl_translate_link_cached(linked, fn->_stage, idx, sz, pay, k2, &te);
++    // MPS keeps its buffers in a local object that it passes to the linked functions by address, which the translator can
++    // follow only in part. Inlined and scalar-replaced by LLVM there is no such object, and every later variant of the
++    // pipeline (samplers, threadgroup lengths) starts from this text too.
++    NSData *spv = nil;
++    if (!usesTable && [fn->_stage isEqualToString:@"kernel"] && !getenv("NVMTL_NO_LINK_OPT")) {
++        NSString *whole = nvmtl_llvm_specialized_cached(linked, idx, sz, pay, k2);
++        NSString *oe = nil;
++        if (whole) spv = nvmtl_translate_link_cached(whole, fn->_stage, idx, sz, pay, 0, &oe);
++        if (spv) linked = whole;
++        else nvlog("link: \"%s\" translates as linked (optimised text: %s)", fn->_fname.UTF8String, oe.UTF8String ?: "none");
++    }
++    if (!spv) spv = nvmtl_translate_link_cached(linked, fn->_stage, idx, sz, pay, k2, &te);
+     free(idx); free(sz); free(bytes); free(pay);
+     if (!spv && dumpDir)
+         [(te ?: @"(no reason)") writeToFile:[dumpDir stringByAppendingFormat:@"/%@.err.txt", fn->_fname] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+diff --git a/translator/translator/src/passes/mod.rs b/translator/translator/src/passes/mod.rs
+index 3bfc0cc..244cbb5 100644
+--- a/translator/translator/src/passes/mod.rs
++++ b/translator/translator/src/passes/mod.rs
+@@ -3106,6 +3106,7 @@ pub(crate) fn transform_with_options_and_sidecar(
+ 
+     resources::sink_loop_header_texture_array_loads(&mut ctx, entry_idx);
+     resources::route_texture_array_elements_through_heap(&mut ctx, entry_idx);
++    resources::route_device_buffer_arrays_through_table(&mut ctx, kern)?;
+     ctx.emit_sidecar.local_pointer_field_stores.clear();
+     ctx.emit_sidecar.aggregate_pointer_values.clear();
+     finalize(&mut ctx, entry_idx, &stage, frag, vert)?;
+diff --git a/translator/translator/src/passes/resources/buffer_addresses.rs b/translator/translator/src/passes/resources/buffer_addresses.rs
+index 6be7cdf..ca8312b 100644
+--- a/translator/translator/src/passes/resources/buffer_addresses.rs
++++ b/translator/translator/src/passes/resources/buffer_addresses.rs
+@@ -353,3 +353,111 @@ pub(in crate::passes) fn lower_buffer_address_facts(
+     ctx.emit_sidecar.buffer_address_words.clear();
+     Ok(())
+ }
++
++/// `array<device void*, N> buffers [[buffer(L)]]` takes the argument slots L, L+1, ..., and Metal hands the kernel a
++/// thread-space array of their addresses. Element i is entry L+i of the buffer-address table, so a load from the array
++/// is a load from the table. (The parameter's own variable is the buffer bound at L: read through it, the elements
++/// would be that buffer's contents.)
++pub(in crate::passes) fn route_device_buffer_arrays_through_table(
++    ctx: &mut Ctx,
++    kern: Option<&KernMeta>,
++) -> Result<(), String> {
++    let Some(kern) = kern else { return Ok(()) };
++    let locations: Vec<u32> = kern
++        .buffer_type_names
++        .iter()
++        .filter(|(_, name)| crate::meta::is_device_buffer_array_type_name(name))
++        .filter_map(|(param, _)| match kern.role_of(*param) {
++            Some(KernRole::Buffer(location)) => Some(*location),
++            _ => None,
++        })
++        .collect();
++    if locations.is_empty() {
++        return Ok(());
++    }
++    let set = ctx.descriptor_layout.set;
++    let decorated = |ctx: &Ctx, target: Word, decoration: Decoration| {
++        ctx.module.annotations.iter().find_map(|i| match i.operands.as_slice() {
++            [Operand::IdRef(id), Operand::Decoration(d), Operand::LiteralBit32(v)]
++                if i.class.opcode == Op::Decorate && *id == target && *d == decoration => Some(*v),
++            _ => None,
++        })
++    };
++    let arrays: HashMap<Word, u32> = ctx
++        .module
++        .types_global_values
++        .iter()
++        .chain(ctx.new_globals.iter())
++        .filter(|i| {
++            i.class.opcode == Op::Variable
++                && i.operands.first() == Some(&Operand::StorageClass(StorageClass::StorageBuffer))
++        })
++        .filter_map(|i| i.result_id)
++        .filter(|var| decorated(ctx, *var, Decoration::DescriptorSet) == Some(set))
++        .filter_map(|var| {
++            decorated(ctx, var, Decoration::Binding).filter(|b| locations.contains(b)).map(|b| (var, b))
++        })
++        .collect();
++    let used = ctx.module.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter())
++        .any(|i| i.operands.iter().any(|o| matches!(o, Operand::IdRef(id) if arrays.contains_key(id))));
++    if !used {
++        return Ok(());
++    }
++    let uint_ty = ctx.ty_uint();
++    let (table, uint_ptr_ty, None) = ensure_address_table(ctx)? else {
++        return Err("a device buffer array needs a uvec2 buffer-address table".to_string());
++    };
++    let zero = ctx.const_uint(0);
++    let one = ctx.const_uint(1);
++    for function_idx in 0..ctx.module.functions.len() {
++        for block_idx in 0..ctx.module.functions[function_idx].blocks.len() {
++            let instructions =
++                std::mem::take(&mut ctx.module.functions[function_idx].blocks[block_idx].instructions);
++            let mut rewritten = Vec::with_capacity(instructions.len());
++            for inst in instructions {
++                let Some(location) = inst.operands.iter().find_map(|o| match o {
++                    Operand::IdRef(id) => arrays.get(id).copied(),
++                    _ => None,
++                }) else {
++                    rewritten.push(inst);
++                    continue;
++                };
++                let word = match (inst.class.opcode, inst.operands.as_slice()) {
++                    (Op::AccessChain | Op::InBoundsAccessChain, [_, _, Operand::IdRef(word)])
++                        if inst.result_type == Some(uint_ptr_ty) => *word,
++                    (op, _) => return Err(format!("device buffer array read through an unsupported {op:?}")),
++                };
++                let constant = ctx
++                    .module
++                    .types_global_values
++                    .iter()
++                    .chain(ctx.new_globals.iter())
++                    .find(|i| i.result_id == Some(word) && i.class.opcode == Op::Constant)
++                    .and_then(|i| match i.operands.first() {
++                        Some(Operand::LiteralBit32(v)) => Some(*v),
++                        _ => None,
++                    });
++                let (entry, half) = if let Some(word) = constant {
++                    (ctx.const_uint(location + word / 2), ctx.const_uint(word % 2))
++                } else {
++                    let base = ctx.const_uint(location);
++                    let mut push = |ctx: &mut Ctx, op, a, b| {
++                        let id = ctx.module.fresh_id();
++                        rewritten.push(Instruction::new(op, Some(uint_ty), Some(id), vec![Operand::IdRef(a), Operand::IdRef(b)]));
++                        id
++                    };
++                    let element = push(ctx, Op::ShiftRightLogical, word, one);
++                    (push(ctx, Op::IAdd, element, base), push(ctx, Op::BitwiseAnd, word, one))
++                };
++                rewritten.push(Instruction::new(
++                    Op::AccessChain,
++                    inst.result_type,
++                    inst.result_id,
++                    [table, zero, entry, half].map(Operand::IdRef).to_vec(),
++                ));
++            }
++            ctx.module.functions[function_idx].blocks[block_idx].instructions = rewritten;
++        }
++    }
++    Ok(())
++}
+diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
+index 0e5da20..f3e7589 100644
+--- a/translator/wrapper/src/lib.rs
++++ b/translator/wrapper/src/lib.rs
+@@ -215,7 +215,9 @@ fn on_large_stack<R: Send>(stack_bytes: usize, f: impl FnOnce() -> R + Send) ->
+ }
+ 
+ fn translate_one(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
+-    on_large_stack(TRANSLATE_STACK_BYTES, || translate_one_here(ll, st))?
++    let r = on_large_stack(TRANSLATE_STACK_BYTES, || translate_one_here(ll, st))?;
++    if let Err(e) = &r { dump_failed(ll, st, e); }
++    r
+ }
+ 
+ fn translate_one_here(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
+@@ -235,7 +237,8 @@ fn translate_with_pointer_retry(
+         // is not yet emitted, so pointer-phi construction cannot recover that
+         // identity. Inline the helpers and forward only fields whose sole store
+         // dominates the reads and whose complete address-use graph is known.
+-        Err(e) if e.contains("pointer merge storage mismatch")
++        // A texture handle kept in a local object (MPS's _MPSNDArrays, filled with a null texture) has no address either.
++        Err(e) if e.contains("pointer merge storage mismatch") || e.contains("has no exact BDA address representation")
+             || (e.contains("pointer phi") && e.contains("differing structural sources")) =>
+         {
+             let Some(inlined) = metal2vulkan::inline_and_forward_object_fields(ll) else { return Err(e) };
+@@ -325,7 +328,7 @@ pub extern "C" fn nvmtl_translate(
+             std::mem::forget(b);
+             0
+         }
+-        Err(e) => { dump_failed(ll, st, &e); set_err(&e); -1 }
++        Err(e) => { set_err(&e); -1 }
+     }
+ }) }
+ 
+@@ -386,15 +389,21 @@ pub extern "C" fn nvmtl_specialize_fc(
+         if ptr.is_null() { set_err("null payload"); return -1; }
+         values.push((idx, unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()));
+     }
+-    match metal2vulkan::specialize_air_function_constants(ll, &values) {
+-        Ok(v) => {
+-            let mut b = v.into_owned().into_bytes().into_boxed_slice();
+-            unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
+-            std::mem::forget(b);
+-            0
+-        }
+-        Err(e) => { set_err(&format!("AIR specialization: {e}")); -1 }
+-    }
++    let specialized = match metal2vulkan::specialize_air_function_constants(ll, &values) {
++        Ok(v) => v,
++        Err(e) => { set_err(&format!("AIR specialization: {e}")); return -1; }
++    };
++    // As in nvmtl_translate_fc: a visible function nothing supplied is refused by name only where a call survives.
++    let closed = match metal2vulkan::linked_functions::specialize_visible_function_references(
++        specialized.as_ref(), &metal2vulkan::linked_functions::LinkedFunctionLinkage::default(),
++    ) {
++        Ok(v) => v,
++        Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
++    };
++    let mut b = llvm_text::normalize(closed.as_str()).into_bytes().into_boxed_slice();
++    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
++    std::mem::forget(b);
++    0
+ }
+ 
+ #[no_mangle]
+@@ -860,6 +869,7 @@ pub extern "C" fn nvmtl_reflect_fc(
+     0
+ }) }
+ 
++mod llvm_text;
+ mod buffer_addresses;
+ mod byte_atomics;
+ mod wide_loads;
+diff --git a/translator/wrapper/src/llvm_text.rs b/translator/wrapper/src/llvm_text.rs
+new file mode 100644
+index 0000000..2093578
+--- /dev/null
++++ b/translator/wrapper/src/llvm_text.rs
+@@ -0,0 +1,140 @@
++//! Makes linked, specialised AIR text acceptable to LLVM's own parser.
++//!
++//! The linker appends each visible function's module to the kernel's text. The translator reads that directly, LLVM does
++//! not: names are defined twice, and the appended bodies name attribute groups and metadata of the module they came from,
++//! numbers that mean something else (or nothing) here. Read literally, a function that loads memory could take another
++//! function's `memory(none)`, so nothing after the kernel module keeps such a reference.
++use std::collections::HashSet;
++
++fn name_at(s: &str) -> Option<&str> {
++    // the name starting at s[0] == '@' | '%' | '$', quoted or plain
++    let rest = &s[1..];
++    let len = if rest.starts_with('"') {
++        rest[1..].find('"')? + 2
++    } else {
++        rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '-'))).unwrap_or(rest.len())
++    };
++    (len > 0).then(|| &s[..1 + len])
++}
++
++/// The function a `define` or `declare` line names: the first `@name` directly followed by its parameter list.
++fn function_name(line: &str) -> Option<&str> {
++    line.match_indices('@').find_map(|(at, _)| {
++        let name = name_at(&line[at..])?;
++        line[at + name.len()..].starts_with('(').then_some(name)
++    })
++}
++
++/// The name a top-level `NAME = ...` line gives a value to.
++fn assigned_name(line: &str) -> Option<&str> {
++    let name = match line.as_bytes().first()? {
++        b'@' | b'%' | b'$' => name_at(line)?,
++        b'!' => line.split(' ').next()?,
++        _ if line.starts_with("attributes #") => line[..].split(" = ").next()?,
++        _ => return None,
++    };
++    line[name.len()..].starts_with(" = ").then_some(name)
++}
++
++fn digits(s: &str) -> usize { s.bytes().take_while(u8::is_ascii_digit).count() }
++
++/// Drops `, !kind !N` attachments and ` #N` attribute groups; `group` is written in place of the first group.
++fn without_references(line: &str, group: &str) -> String {
++    let mut out = String::with_capacity(line.len());
++    let mut rest = line;
++    let mut group = Some(group);
++    while let Some(at) = rest.find([',', ' ']) {
++        out.push_str(&rest[..at]);
++        rest = &rest[at..];
++        let body = rest.strip_prefix(", !").or_else(|| rest.strip_prefix(" !"));
++        if let Some(kind) = body {
++            let k = kind.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_')).count();
++            if let Some(id) = kind[k..].strip_prefix(" !") {
++                let d = digits(id);
++                if k > 0 && d > 0 { rest = &id[d..]; continue; }
++            }
++        }
++        if let Some(id) = rest.strip_prefix(" #") {
++            let d = digits(id);
++            if d > 0 { out.push_str(group.take().unwrap_or("")); rest = &id[d..]; continue; }
++        }
++        out.push_str(&rest[..1]);
++        rest = &rest[1..];
++    }
++    out.push_str(rest);
++    out
++}
++
++pub fn normalize(ll: &str) -> String {
++    let defined: HashSet<&str> = ll.lines().filter(|l| l.starts_with("define ")).filter_map(function_name).collect();
++    let mut seen: HashSet<&str> = HashSet::new();
++    let mut out = String::with_capacity(ll.len());
++    let (mut appended, mut tables, mut in_body, mut drop_body) = (false, false, false, false);
++    for line in ll.lines() {
++        if in_body {
++            if !drop_body {
++                if appended { out.push_str(&without_references(line, "")); } else { out.push_str(line); }
++                out.push('\n');
++            }
++            if line == "}" { in_body = false; }
++            continue;
++        }
++        // The kernel module ends with its attribute and metadata tables; what is declared after them was appended.
++        if line.starts_with("attributes #") || line.starts_with('!') { tables = true; }
++        else if tables && matches!(line.as_bytes().first(), Some(b'@' | b'%' | b'd')) { appended = true; }
++        if line.starts_with("define ") {
++            in_body = true;
++            drop_body = function_name(line).is_some_and(|n| !seen.insert(n));
++            if drop_body { continue; }
++            if appended {
++                // Only the kernel calls it. Inlined for good, the objects passed to it by address can be taken apart.
++                let local = line.starts_with("define internal ") || line.starts_with("define private ");
++                out.push_str(if local { "define " } else { "define internal " });
++                out.push_str(&without_references(&line["define ".len()..], " alwaysinline nounwind"));
++            } else { out.push_str(line); }
++        } else if line.starts_with("declare ") {
++            if function_name(line).is_some_and(|n| defined.contains(n) || !seen.insert(n)) { continue; }
++            // A static initializer calls this one; with a body LLVM can evaluate the initializer.
++            if line.contains(" i8 @air.normalize_function_constant_predicate.i8(i8") {
++                out.push_str("define internal i8 @air.normalize_function_constant_predicate.i8(i8 %x) alwaysinline nounwind {\n  \
++                    %set = icmp ne i8 %x, 0\n  %bool = zext i1 %set to i8\n  ret i8 %bool\n}\n");
++                continue;
++            }
++            if appended { out.push_str(&without_references(line, " convergent nounwind")); } else { out.push_str(line); }
++        } else {
++            if assigned_name(line).is_some_and(|n| !seen.insert(n)) { continue; }
++            // A specialised constant is final: LLVM may evaluate the static initializers that read it.
++            if line.starts_with('@') && line.contains("\"air.fc_initializer\"") {
++                out.push_str(&line.replacen(" externally_initialized", "", 1));
++            } else { out.push_str(line); }
++        }
++        out.push('\n');
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn appended_modules_lose_foreign_references_and_duplicates() {
++        let ll = "@c = internal addrspace(2) externally_initialized constant i32 3, section \"air.fc_initializer\", align 4\n\
++            define void @k() #0 {\n  %1 = load i32, ptr %p, align 4, !tbaa !2\n  ret void\n}\n\
++            declare float @f(ptr) #1\n\
++            attributes #0 = { nounwind }\nattributes #1 = { memory(none) }\n!2 = !{!3, !3, i64 0}\n\
++            %t = type { i32 }\n\
++            define internal void @h() #7 align 2 {\n  ret void\n}\n\
++            define float @f(ptr %p) local_unnamed_addr #1 {\n  %v = load float, ptr %p, align 4, !tbaa !2\n  %w = call float @air.g(float %v) #1, !x !9\n  ret float %w\n}\n\
++            declare float @air.g(float) #1\n\
++            define internal void @h() #7 {\n  unreachable\n}\n";
++        let n = normalize(ll);
++        assert!(n.starts_with("@c = internal addrspace(2) constant i32 3"));
++        assert!(n.contains("define void @k() #0 {\n  %1 = load i32, ptr %p, align 4, !tbaa !2\n"));
++        assert!(n.contains("define internal float @f(ptr %p) local_unnamed_addr alwaysinline nounwind {\n  %v = load float, ptr %p, align 4\n  %w = call float @air.g(float %v)\n"));
++        assert!(n.contains("declare float @air.g(float) convergent nounwind\n"));
++        assert!(!n.contains("declare float @f"));
++        assert_eq!(n.matches("@h()").count(), 1);
++        assert!(!n.contains("unreachable"));
++    }
++}

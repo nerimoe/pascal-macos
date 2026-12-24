@@ -1,0 +1,93 @@
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -2560,12 +2560,28 @@
+               (unsigned long long)(nvmtl_vk_vram_bytes() >> 20), (unsigned long long)(bud >> 20), (unsigned long long)(used >> 20), m ? "measured" : "estimated",
+               nvmtl_tex_objs_live(), nvmtl_tex_objs_released()); }
+ }
+-static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem, const char *what)
++// NVK compresses an image only when its memory is allocated for that image alone. Compression works on 64 KiB pages, so
++// smaller images keep packed allocations. Returns `d` to chain, or NULL.
++static const void *nvmtl_own_memory(VkImage img, VkMemoryDedicatedAllocateInfo *d)
+ {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("NVMTL_COMPRESS"); on = !e || e[0] != '0'; }
++    if (!on) return NULL;
++    VkMemoryDedicatedRequirements own = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
++    VkMemoryRequirements2 mr = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &own };
++    const VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, img };
++    pvkGetImageMemoryRequirements2(g_dev, &info, &mr);
++    if (!own.prefersDedicatedAllocation || mr.memoryRequirements.size < 65536) return NULL;
++    *d = (VkMemoryDedicatedAllocateInfo){ VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, img, VK_NULL_HANDLE };
++    return d;
++}
++static VkResult nvmtl_vk_alloc_image_mem(VkImage img, const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem, const char *what)
++{
+     *sysmem = 0;
+     int mt = memtype(mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+     if (mt < 0) { nvlog("vk: no device-local memory type for the %s image", what); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+-    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr->size, (uint32_t)mt };
++    VkMemoryDedicatedAllocateInfo own;
++    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nvmtl_own_memory(img, &own), mr->size, (uint32_t)mt };
+     uint64_t bud = 0, used = 0, freev = 0; int measured = 0;
+     int gate = nvmtl_vk_vram_wall(mr->size, &freev, &bud, &used, &measured);
+     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -2635,10 +2651,10 @@
+     }
+     return r;
+ }
+-static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem, const char *what)
++static VkResult nvmtl_alloc_opaque_image_mem(void *img, const VkMemoryRequirements *mr, void **out, uint32_t *sysmem, const char *what)
+ {
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+-    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, sysmem, what);
++    VkResult result = nvmtl_vk_alloc_image_mem((VkImage)img, mr, &memory, sysmem, what);
+     if (result == VK_SUCCESS) {
+         *out = memory;
+         if (!*sysmem) nvmtl_vk_budget_charge(mr->size);
+@@ -2710,7 +2726,7 @@
+     nvmtl_vk_image_mutable(&ici, out);
+     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(ms)");
+     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
+-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "multisample"), "vkAllocateMemory(ms)");
++    VKCK(nvmtl_alloc_opaque_image_mem(out->img, &mr, &out->mem, &out->sysmem, "multisample"), "vkAllocateMemory(ms)");
+     out->alloc = mr.size;
+     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(ms)");
+     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, (VkFormat)vkfmt,
+@@ -2874,7 +2890,7 @@
+     }
+     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
+     if (image_pool_bind(out)) {
+-        VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour"), "vkAllocateMemory(image)");
++        VKCK(nvmtl_alloc_opaque_image_mem(out->img, &mr, &out->mem, &out->sysmem, "colour"), "vkAllocateMemory(image)");
+         out->alloc = mr.size;
+         VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory");
+     }
+@@ -5226,7 +5242,7 @@
+     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(depth)");
+     out->usage = (uint32_t)ici.usage;
+     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
+-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth"), "vkAllocateMemory(depth)");
++    VKCK(nvmtl_alloc_opaque_image_mem(out->img, &mr, &out->mem, &out->sysmem, "depth"), "vkAllocateMemory(depth)");
+     out->alloc = mr.size;
+     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(depth)");
+     VkImageViewType vt = out->mtl_type == 3 || out->mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : out->mtl_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE
+@@ -9189,7 +9205,8 @@
+         mt = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+     }
+     if (mt < 0) { pvkDestroyImage(g_dev, img, NULL); return -1; }
+-    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)mt };
++    VkMemoryDedicatedAllocateInfo own;
++    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, to_sysmem ? NULL : nvmtl_own_memory(img, &own), mr.size, (uint32_t)mt };
+     if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS) { pvkDestroyImage(g_dev, img, NULL); if (!to_sysmem) g_res1_refused++; return to_sysmem ? -1 : 1; }
+     if (pvkBindImageMemory(g_dev, img, mem, 0) != VK_SUCCESS) { pvkFreeMemory(g_dev, mem, NULL); pvkDestroyImage(g_dev, img, NULL); return -1; }
+     VkComponentMapping swz = nvmtl_a8_mapping(a8);
+@@ -9290,7 +9307,8 @@
+         mt = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+     }
+     if (mt < 0) { pvkDestroyImage(g_dev, img, NULL); return -1; }
+-    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)mt };
++    VkMemoryDedicatedAllocateInfo own;
++    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, to_sysmem ? NULL : nvmtl_own_memory(img, &own), mr.size, (uint32_t)mt };
+     if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS) { pvkDestroyImage(g_dev, img, NULL); return to_sysmem ? -1 : 1; }
+     if (pvkBindImageMemory(g_dev, img, mem, 0) != VK_SUCCESS) goto fail;
+     { VkComponentMapping swz = ds ? (VkComponentMapping){ 0 } : nvmtl_a8_mapping(a8);

@@ -1,0 +1,92 @@
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a2/src/nouveau/compiler/meson.build b/src/nouveau/compiler/meson.build
+--- a/src/nouveau/compiler/meson.build
++++ b/src/nouveau/compiler/meson.build
+@@ -19,6 +19,7 @@
+   'nak.h',
+   'nak_nir.c',
+   'nak_nir_flatten_loads.c',
++  'nak_nir_split_address.c',
+   'nak_nir_lower_cf.c',
+   'nak_nir_lower_cmat.c',
+   'nak_nir_lower_fs_inputs.c',
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a2/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2593,6 +2593,11 @@
+                           nir_var_shader_temp;
+    vectorize_opts.callback = nak_mem_vectorize_cb;
+    vectorize_opts.robust_modes = robust2_modes;
++   if (!getenv("NAK_NO_SPLIT_ADDR") && OPT(nir, nak_nir_split_address)) {
++      OPT(nir, nir_opt_constant_folding);
++      OPT(nir, nir_opt_cse);
++      OPT(nir, nir_opt_dce);
++   }
+    OPT(nir, nir_opt_load_store_vectorize, &vectorize_opts);
+ 
+    nir_lower_mem_access_bit_sizes_options mem_bit_size_options = {
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a2/src/nouveau/compiler/nak_nir_split_address.c b/src/nouveau/compiler/nak_nir_split_address.c
+--- a/src/nouveau/compiler/nak_nir_split_address.c
++++ b/src/nouveau/compiler/nak_nir_split_address.c
+@@ -0,0 +1,51 @@
++/*
++ * Addresses built as base + u2u64(x + K) hide from the load/store vectorizer
++ * that x + 0, x + 4, x + 8 and x + 12 are neighbours: the 32-bit sum could
++ * wrap.  It cannot where x has enough low zero bits: for x a multiple of 2^z,
++ * u2u64(x + K) == u2u64(x + (K & -2^z)) + (K & (2^z - 1)).
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "nak_private.h"
++#include "nir_builder.h"
++#include "nir_range_analysis.h"
++
++static bool
++split_address(nir_builder *b, nir_alu_instr *alu, void *ht)
++{
++   if (alu->op != nir_op_u2u64 || alu->def.num_components != 1)
++      return false;
++
++   nir_scalar sum = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
++   if (sum.def->bit_size != 32 || !nir_scalar_is_alu(sum) ||
++       nir_scalar_alu_op(sum) != nir_op_iadd)
++      return false;
++
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar k = nir_scalar_chase_alu_src(sum, i);
++      nir_scalar x = nir_scalar_chase_alu_src(sum, 1 - i);
++      if (!nir_scalar_is_const(k))
++         continue;
++
++      const uint32_t K = nir_scalar_as_uint(k);
++      const unsigned zeros = MIN2(nir_def_num_lsb_zero(ht, x), 12);
++      const uint32_t low = K & ((1u << zeros) - 1);
++      if (low == 0)
++         return false;
++
++      b->cursor = nir_before_instr(&alu->instr);
++      nir_def *high = nir_iadd_imm(b, nir_mov_scalar(b, x), K - low);
++      nir_def_replace(&alu->def, nir_iadd_imm(b, nir_u2u64(b, high), low));
++      return true;
++   }
++   return false;
++}
++
++bool
++nak_nir_split_address(nir_shader *nir)
++{
++   struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
++   bool progress = nir_shader_alu_pass(nir, split_address, nir_metadata_control_flow, ht);
++   _mesa_hash_table_destroy(ht, NULL);
++   return progress;
++}
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a2/src/nouveau/compiler/nak_private.h b/src/nouveau/compiler/nak_private.h
+--- a/src/nouveau/compiler/nak_private.h
++++ b/src/nouveau/compiler/nak_private.h
+@@ -201,6 +201,7 @@
+ })
+ 
+ bool nak_nir_flatten_loads(nir_shader *nir);
++bool nak_nir_split_address(nir_shader *nir);
+ bool nak_nir_lower_scan_reduce(nir_shader *shader, const struct nak_compiler *nak);
+ bool nak_nir_lower_tex(nir_shader *nir, const struct nak_compiler *nak);
+ bool nak_nir_lower_gs_intrinsics(nir_shader *shader);

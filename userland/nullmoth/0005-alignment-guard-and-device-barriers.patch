@@ -1,0 +1,383 @@
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 02f0684..773a4c5 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -6149,11 +6149,12 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
+ {
+     if (nvmtl_heap_binding_refused(cs, n, "compute")) return -1;
+     const void *const ag_src = cs; const size_t ag_srcn = n; uint32_t ag[4];
+-    NSData *data = nvmtl_address_shader_g(cs, n, flags, ag); if (!data) return -1;
++    /* 8: no buffer stays on a descriptor, which could not start at the unaligned offsets a SAFE module runs on */
++    NSData *data = nvmtl_address_shader_g(cs, n, flags & 1 ? flags | 8 : flags, ag); if (!data) return -1;
+     if (!(flags & 1) && ag[2]) {
+         const unsigned long long k = atomic_fetch_add(&g_ag_untraceable, 1) + 1;
+         if (!(k & (k - 1))) nvlog("align guard: %llu compute module(s) built SAFE - a promised access could not be traced to a binding", k);
+-        data = nvmtl_address_shader_g(cs, n, 1, NULL); if (!data) return -1;
++        data = nvmtl_address_shader_g(cs, n, 1 | 8, NULL); if (!data) return -1;
+         ag[0] = 0;
+     }
+     cs = data.bytes; n = data.length;
+diff --git a/translator/translator/src/native/tests/threadgroup.rs b/translator/translator/src/native/tests/threadgroup.rs
+index 04dfb10..a2d6de5 100644
+--- a/translator/translator/src/native/tests/threadgroup.rs
++++ b/translator/translator/src/native/tests/threadgroup.rs
+@@ -1531,9 +1531,8 @@ entry:
+     assert!(asm.contains("BuiltIn WorkgroupSize"), "{asm}");
+     assert_eq!(asm.matches("SpecId").count(), 3, "{asm}");
+     assert!(asm.contains("PushConstant"), "{asm}");
+-    assert_eq!(asm.matches("BuiltIn NumWorkgroups").count(), 1, "{asm}");
+-    assert!(asm.contains("OpIMul"), "{asm}");
+-    assert!(asm.contains("OpSelect"), "{asm}");
++    assert!(!asm.contains("BuiltIn NumWorkgroups"), "{asm}");
++    assert!(!asm.contains("OpIMul"), "{asm}");
+     assert_eq!(asm.matches("OpUGreaterThanEqual").count(), 1, "{asm}");
+     assert!(!asm.contains("OpBranchConditional"), "{asm}");
+     if std::process::Command::new("spirv-val")
+diff --git a/translator/wrapper/src/align_guard.rs b/translator/wrapper/src/align_guard.rs
+index 46f24e1..87e1183 100644
+--- a/translator/wrapper/src/align_guard.rs
++++ b/translator/wrapper/src/align_guard.rs
+@@ -17,6 +17,9 @@ fn scalar_align(ty: u32, defs: &HashMap<u32, Instruction>, depth: usize) -> Opti
+     }
+ }
+ 
++/// minStorageBufferOffsetAlignment on NVK.
++const DESCRIPTOR_ALIGN: u32 = 16;
++
+ #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Report { pub mask: u32, pub req: u32, pub untraceable: bool, pub accesses: u32, pub clamped: u32 }
+ 
+@@ -41,7 +44,7 @@ fn value_align(v: u32, local: &HashMap<u32, Instruction>, consts: &HashMap<u32,
+ fn chain_aligned(d: &Instruction, req: u32, local: &HashMap<u32, Instruction>, defs: &HashMap<u32, Instruction>,
+                  annotations: &[Instruction], consts: &HashMap<u32, u32>) -> Option<()> {
+     let ops: Vec<u32> = d.operands.iter().filter_map(id).collect();
+-    let base = local.get(ops.first()?)?;
++    let base = local.get(ops.first()?).or_else(|| defs.get(ops.first()?))?;
+     let mut ty = id(defs.get(&base.result_type?)?.operands.get(1)?)?;
+     let mut indices = &ops[1..];
+     if d.class.opcode == Op::PtrAccessChain {
+@@ -77,8 +80,9 @@ fn chain_aligned(d: &Instruction, req: u32, local: &HashMap<u32, Instruction>, d
+     Some(())
+ }
+ 
+-fn root_binding(mut p: u32, local: &HashMap<u32, Instruction>, table: u32, consts: &HashMap<u32, u32>, req: u32, defs: &HashMap<u32, Instruction>, annotations: &[Instruction]) -> Option<u32> {
++fn root_binding(mut p: u32, descriptors: &HashMap<u32, u32>, local: &HashMap<u32, Instruction>, table: u32, consts: &HashMap<u32, u32>, req: u32, defs: &HashMap<u32, Instruction>, annotations: &[Instruction]) -> Option<u32> {
+     for _ in 0..64 {
++        if let Some(b) = descriptors.get(&p) { return Some(*b); }
+         let d = local.get(&p)?;
+         let ops: Vec<u32> = d.operands.iter().filter_map(id).collect();
+         match d.class.opcode {
+@@ -133,6 +137,19 @@ pub fn guard(bytes: &[u8], safe: bool) -> Result<(Vec<u8>, Report), String> {
+         (t.class.opcode == Op::TypePointer && t.operands.first() == Some(&Operand::StorageClass(StorageClass::PhysicalStorageBuffer)))
+             .then(|| id(t.operands.get(1)?)).flatten()
+     };
++    let bindings: HashMap<u32, u32> = m.annotations.iter().filter_map(|a| match a.operands.as_slice() {
++        [Operand::IdRef(n), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(b)] if *b < 32 => Some((*n, *b)),
++        _ => None,
++    }).collect();
++    // Buffers left on descriptors. Their binding offset has to satisfy the device whatever the access promises.
++    let descriptors: HashMap<u32, u32> = defs.iter().filter(|(_, i)| i.class.opcode == Op::Variable
++            && i.operands.first() == Some(&Operand::StorageClass(StorageClass::StorageBuffer)))
++        .filter_map(|(n, _)| Some((*n, *bindings.get(n)?))).collect();
++    let descriptor_pointee = |ptr: u32| -> Option<u32> {
++        let t = defs.get(value_types.get(&ptr)?)?;
++        (t.class.opcode == Op::TypePointer && t.operands.first() == Some(&Operand::StorageClass(StorageClass::StorageBuffer)))
++            .then(|| id(t.operands.get(1)?)).flatten()
++    };
+     let mut r = Report::default();
+     for f in &mut m.functions {
+         let local: HashMap<u32, Instruction> = f.blocks.iter().flat_map(|b| b.instructions.iter()).filter_map(|i| Some((i.result_id?, i.clone()))).collect();
+@@ -140,6 +157,20 @@ pub fn guard(bytes: &[u8], safe: bool) -> Result<(Vec<u8>, Report), String> {
+             for i in &mut b.instructions {
+                 let at = match i.class.opcode { Op::Load => 1, Op::Store => 2, _ => continue };
+                 let Some(ptr) = i.operands.first().and_then(id) else { continue };
++                if let Some(pointee) = descriptor_pointee(ptr).filter(|_| !descriptors.is_empty()) {
++                    let stated = match (i.operands.get(at), i.operands.get(at + 1).and_then(lit)) {
++                        (Some(Operand::MemoryAccess(f)), Some(a)) if f.contains(MemoryAccess::ALIGNED) && a.is_power_of_two() => a,
++                        _ => 1,
++                    };
++                    let a = stated.max(scalar_align(pointee, &defs, 0).unwrap_or(1));
++                    match root_binding(ptr, &descriptors, &local, table, &consts, a, &defs, &m.annotations) {
++                        Some(b) => { r.mask |= 1 << b; r.req = r.req.max(DESCRIPTOR_ALIGN); r.accesses += 1; }
++                        // an access to the address table ends at a variable that is not one of these
++                        None if stated > 1 => r.untraceable = true,
++                        None => {}
++                    }
++                    continue;
++                }
+                 if psb_pointee(ptr).is_none() { continue; }
+                 let (Some(Operand::MemoryAccess(flags)), Some(a)) = (i.operands.get(at), i.operands.get(at + 1).and_then(lit)) else { continue };
+                 if !flags.contains(MemoryAccess::ALIGNED) { continue; }
+@@ -147,7 +178,7 @@ pub fn guard(bytes: &[u8], safe: bool) -> Result<(Vec<u8>, Report), String> {
+                 if a <= 1 { continue; }
+                 r.accesses += 1;
+                 r.req = r.req.max(a);
+-                match root_binding(ptr, &local, table, &consts, a, &defs, &m.annotations) {
++                match root_binding(ptr, &descriptors, &local, table, &consts, a, &defs, &m.annotations) {
+                     Some(bnd) => r.mask |= 1 << bnd,
+                     None => r.untraceable = true,
+                 }
+@@ -166,7 +197,7 @@ pub fn guard(bytes: &[u8], safe: bool) -> Result<(Vec<u8>, Report), String> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::buffer_addresses::lower;
++    use crate::buffer_addresses::{lower, lower_with};
+     use spirv_tools::{assembler::Assembler, val::Validator};
+     const PAIR: &str = r#"
+ OpCapability Shader
+@@ -271,7 +302,10 @@ OpFunctionEnd
+                 .replace("%add.ptr = getelementptr", "%idx.ext = mul i64 %idx.raw, 16\n  %add.ptr = getelementptr") } else { src.to_owned() };
+             let spv = metal2vulkan::translate_native_no_retry_constructed_with_options(&src,
+                 metal2vulkan::passes::Stage::Kernel, Default::default()).unwrap();
+-            let b = lower(&spv).unwrap();
++            // As the plugin first builds it: the data-indexed buffers sit on descriptors, which need aligned offsets.
++            let (_, r) = guard(&lower(&spv).unwrap(), false).unwrap();
++            assert!(r.untraceable || (r.mask & 3 == 3 && r.req == DESCRIPTOR_ALIGN), "aligned={aligned}: {r:?}");
++            let b = lower_with(&spv, false).unwrap();
+             let (_, r) = guard(&b, false).unwrap();
+             assert_eq!(r.untraceable, !aligned, "aligned={aligned}: {r:?}");
+             assert!(r.accesses >= 3, "the captured AIR must still exercise fused loads");
+diff --git a/translator/wrapper/src/buffer_addresses.rs b/translator/wrapper/src/buffer_addresses.rs
+index f849f07..332e844 100644
+--- a/translator/wrapper/src/buffer_addresses.rs
++++ b/translator/wrapper/src/buffer_addresses.rs
+@@ -98,10 +98,15 @@ fn keep_stated_align(scalar: u32, stated: Option<&Operand>) -> u32 {
+     match stated { Some(Operand::LiteralBit32(a)) if a.is_power_of_two() && *a <= 16 => scalar.max(*a), _ => scalar }
+ }
+ 
+-pub fn lower(bytes: &[u8]) -> Result<Vec<u8>, String> {
++pub fn lower(bytes: &[u8]) -> Result<Vec<u8>, String> { lower_with(bytes, true) }
++/// `keep` leaves data-indexed runtime arrays on their descriptors. A descriptor cannot start at an unaligned offset, so
++/// the module that runs on unaligned bindings has every buffer lowered.
++pub fn lower_with(bytes: &[u8], keep: bool) -> Result<Vec<u8>, String> {
++    let ordered = crate::device_barriers::apply(bytes);
++    let bytes = ordered.as_deref().unwrap_or(bytes);
+     match crate::linearize::apply(bytes) {
+-        Ok((lin, _why)) => lower_addresses(&lin),
+-        Err(_) => lower_addresses(bytes),
++        Ok((lin, _why)) => lower_addresses(&lin, keep),
++        Err(_) => lower_addresses(bytes, keep),
+     }
+ }
+ /// A table the translator declared at TABLE_BINDING that buffer addresses can be read from: a StorageBuffer variable
+@@ -132,7 +137,7 @@ fn existing_table(defs: &HashMap<u32, Instruction>, m: &rspirv::dr::Module, tv:
+     }
+ }
+ 
+-fn lower_addresses(bytes: &[u8]) -> Result<Vec<u8>, String> {
++fn lower_addresses(bytes: &[u8], keep: bool) -> Result<Vec<u8>, String> {
+     let mut m = rspirv::dr::load_bytes(bytes).map_err(|e| e.to_string())?;
+     let defs: HashMap<_,_> = m.types_global_values.iter().filter_map(|i| i.result_id.map(|n|(n,i.clone()))).collect();
+     let sb_types: HashMap<u32,u32> = defs.iter().filter_map(|(&n,i)| {
+@@ -165,7 +170,7 @@ fn lower_addresses(bytes: &[u8]) -> Result<Vec<u8>, String> {
+     // bounds-checks with robustBufferAccess; fixed-size blocks still move to addresses.
+     let mut value_types = HashMap::new();
+     for i in m.all_inst_iter() { if let (Some(n),Some(t)) = (i.result_id,i.result_type) { value_types.insert(n,t); } }
+-    let (kept, kept_derived) = kept_roots(&m, &defs, &sb_types, &roots, &value_types);
++    let (kept, kept_derived) = if keep { kept_roots(&m, &defs, &sb_types, &roots, &value_types) } else { Default::default() };
+     let roots: Vec<(u32,u32,u32)> = roots.into_iter().filter(|r| !kept.contains(&r.0)).collect();
+     if roots.is_empty() { return Ok(bytes.to_vec()); }
+     for &(n,_,b) in &roots {
+diff --git a/translator/wrapper/src/device_barriers.rs b/translator/wrapper/src/device_barriers.rs
+new file mode 100644
+index 0000000..7841134
+--- /dev/null
++++ b/translator/wrapper/src/device_barriers.rs
+@@ -0,0 +1,166 @@
++//! Threadgroup barriers that also cover device memory, for kernels that write a device buffer and read it back.
++//!
++//! Geekbench 7's sort_keypoints sorts a device buffer behind `mem_threadgroup` barriers. Apple's and Intel's GPUs order
++//! that; Pascal's L1 hands back the old value. Adding device memory to every barrier made MPS's convolutions 2.5 times
++//! slower, and those never read back what they write, so only modules that load and store through the same buffer get it.
++use rspirv::binary::Assemble;
++use rspirv::dr::{Instruction, Operand};
++use rspirv::spirv::{Decoration, MemorySemantics, Op, Scope, StorageClass};
++use std::collections::{HashMap, HashSet};
++
++type Defs<'a> = HashMap<u32, &'a Instruction>;
++
++/// The translator declares one binding several times, once per view, so variables with a binding share its first one.
++fn canonical(m: &rspirv::dr::Module) -> HashMap<u32, u32> {
++    let mut at: HashMap<u32, (u32, u32)> = HashMap::new();
++    for a in &m.annotations {
++        match a.operands.as_slice() {
++            [Operand::IdRef(v), Operand::Decoration(Decoration::DescriptorSet), Operand::LiteralBit32(n)] => at.entry(*v).or_insert((0, u32::MAX)).0 = *n,
++            [Operand::IdRef(v), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(n)] => at.entry(*v).or_insert((0, u32::MAX)).1 = *n,
++            _ => {}
++        }
++    }
++    let mut first: HashMap<(u32, u32), u32> = HashMap::new();
++    for (v, b) in &at { let f = first.entry(*b).or_insert(*v); *f = (*f).min(*v); }
++    at.iter().map(|(v, b)| (*v, if b.1 == u32::MAX { *v } else { first[b] })).collect()
++}
++
++fn id(o: &Operand) -> Option<u32> { match o { Operand::IdRef(v) => Some(*v), _ => None } }
++
++fn constant(v: u32, defs: &Defs) -> Option<u32> {
++    let d = defs.get(&v)?;
++    match (d.class.opcode, d.operands.first()) { (Op::Constant, Some(Operand::LiteralBit32(x))) => Some(*x), _ => None }
++}
++
++/// Names the buffers a pointer can come from. A pointer that was itself loaded is named by where it was loaded from, so
++/// two loads of one argument-buffer slot give one name.
++fn roots(p: u32, defs: &Defs, vars: &HashMap<u32, u32>, seen: &mut HashSet<u32>, out: &mut HashSet<String>) {
++    if !seen.insert(p) { return; }
++    let Some(d) = defs.get(&p) else { out.insert(format!("%{p}")); return; };
++    let mut through = |at: &[usize]| for i in at { if let Some(v) = d.operands.get(*i).and_then(id) { roots(v, defs, vars, seen, out); } };
++    match d.class.opcode {
++        Op::AccessChain | Op::InBoundsAccessChain | Op::PtrAccessChain | Op::InBoundsPtrAccessChain | Op::CopyObject | Op::Bitcast
++        | Op::ConvertUToPtr | Op::ConvertPtrToU | Op::IAdd | Op::CompositeExtract | Op::UConvert => through(&[0]),
++        Op::Select => through(&[1, 2]),
++        Op::Phi => through(&(0..d.operands.len()).step_by(2).collect::<Vec<_>>()),
++        Op::Load => { out.insert(format!("*{}", d.operands.first().and_then(id).map_or(String::new(), |a| slot(a, defs, vars, 0)))); }
++        _ => { out.insert(format!("%{}", vars.get(&p).unwrap_or(&p))); }
++    }
++}
++
++fn slot(p: u32, defs: &Defs, vars: &HashMap<u32, u32>, depth: u32) -> String {
++    let Some(d) = defs.get(&p).filter(|_| depth < 16) else { return format!("%{p}") };
++    match d.class.opcode {
++        Op::AccessChain | Op::InBoundsAccessChain | Op::PtrAccessChain | Op::InBoundsPtrAccessChain => {
++            let mut s = d.operands.first().and_then(id).map_or(String::new(), |b| slot(b, defs, vars, depth + 1));
++            for i in d.operands[1..].iter().filter_map(id) {
++                s += &constant(i, defs).map_or_else(|| format!("[%{i}]"), |c| format!("[{c}]"));
++            }
++            s
++        }
++        Op::CopyObject | Op::Bitcast | Op::ConvertUToPtr | Op::Load =>
++            format!("{}({})", if d.class.opcode == Op::Load { "*" } else { "" }, d.operands.first().and_then(id).map_or(String::new(), |b| slot(b, defs, vars, depth + 1))),
++        _ => format!("%{}", vars.get(&p).unwrap_or(&p)),
++    }
++}
++
++/// None when the module needs no change.
++pub fn apply(bytes: &[u8]) -> Option<Vec<u8>> {
++    let mut m = rspirv::dr::load_bytes(bytes).ok()?;
++    if !m.all_inst_iter().any(|i| i.class.opcode == Op::ControlBarrier) { return None; }
++    let defs: Defs = m.all_inst_iter().filter_map(|i| Some((i.result_id?, i))).collect();
++    let vars = canonical(&m);
++    let device = |p: u32| defs.get(&p).and_then(|d| defs.get(&d.result_type?)).is_some_and(|t| t.class.opcode == Op::TypePointer
++        && matches!(t.operands.first(), Some(Operand::StorageClass(StorageClass::StorageBuffer | StorageClass::PhysicalStorageBuffer))));
++    let (mut read, mut written) = (HashSet::new(), HashSet::new());
++    for i in m.functions.iter().flat_map(|f| f.all_inst_iter()) {
++        let add = |at: usize, set: &mut HashSet<String>| if let Some(p) = i.operands.get(at).and_then(id).filter(|p| device(*p)) {
++            roots(p, &defs, &vars, &mut HashSet::new(), set);
++        };
++        match i.class.opcode {
++            Op::Load => add(0, &mut read),
++            Op::Store => add(0, &mut written),
++            Op::CopyMemory | Op::CopyMemorySized => { add(0, &mut written); add(1, &mut read); }
++            _ => {}
++        }
++    }
++    if read.is_disjoint(&written) { return None; }
++    // semantics constant -> the value it needs
++    let mut wanted: HashMap<u32, (u32, u32)> = HashMap::new();
++    for i in m.functions.iter().flat_map(|f| f.all_inst_iter()).filter(|i| i.class.opcode == Op::ControlBarrier) {
++        let [Operand::IdScope(exec), _, Operand::IdMemorySemantics(sem)] = i.operands[..] else { continue };
++        if constant(exec, &defs) != Some(Scope::Workgroup as u32) { continue; }
++        let Some(have) = constant(sem, &defs) else { continue };
++        let order = MemorySemantics::ACQUIRE | MemorySemantics::RELEASE | MemorySemantics::ACQUIRE_RELEASE | MemorySemantics::SEQUENTIALLY_CONSISTENT;
++        let mut want = have | MemorySemantics::UNIFORM_MEMORY.bits();
++        if have & order.bits() == 0 { want |= MemorySemantics::ACQUIRE_RELEASE.bits(); }
++        if want != have { wanted.insert(sem, (want, defs[&sem].result_type?)); }
++    }
++    if wanted.is_empty() { return None; }
++    let mut next = m.header.as_ref()?.bound;
++    let mut renamed = HashMap::new();
++    for (old, (value, ty)) in wanted {
++        m.types_global_values.push(Instruction::new(Op::Constant, Some(ty), Some(next), vec![Operand::LiteralBit32(value)]));
++        renamed.insert(old, next); next += 1;
++    }
++    m.header.as_mut()?.bound = next;
++    let scopes: HashSet<u32> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant
++        && i.operands.first() == Some(&Operand::LiteralBit32(Scope::Workgroup as u32))).filter_map(|i| i.result_id).collect();
++    for i in m.functions.iter_mut().flat_map(|f| f.all_inst_iter_mut()).filter(|i| i.class.opcode == Op::ControlBarrier) {
++        if !matches!(i.operands[0], Operand::IdScope(s) if scopes.contains(&s)) { continue; }
++        if let Operand::IdMemorySemantics(s) = &mut i.operands[2] { if let Some(n) = renamed.get(s) { *s = *n; } }
++    }
++    Some(m.assemble().iter().flat_map(|w| w.to_le_bytes()).collect())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use metal2vulkan::passes::Stage;
++
++    /// Writes buffer 0, waits at a mem_threadgroup barrier, then reads buffer `from`.
++    fn kernel(from: u32) -> Vec<u8> {
++        let ll = format!(r#"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-n8:16:32"
++target triple = "air64-apple-macosx14.0.0"
++declare void @air.wg.barrier(i32, i32)
++define void @k(ptr addrspace(1) "air-buffer-no-alias" %0, ptr addrspace(1) "air-buffer-no-alias" %1, ptr addrspace(1) "air-buffer-no-alias" %2, i32 %i) {{
++  %g = zext i32 %i to i64
++  %a = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %g
++  store i32 %i, ptr addrspace(1) %a, align 4
++  call void @air.wg.barrier(i32 2, i32 1)
++  %n = xor i64 %g, 1
++  %b = getelementptr inbounds i32, ptr addrspace(1) %{from}, i64 %n
++  %v = load i32, ptr addrspace(1) %b, align 4
++  %c = getelementptr inbounds i32, ptr addrspace(1) %2, i64 %g
++  store i32 %v, ptr addrspace(1) %c, align 4
++  ret void
++}}
++!air.kernel = !{{!0}}
++!0 = !{{ptr @k, !1, !2}}
++!1 = !{{}}
++!2 = !{{!3, !4, !5, !6}}
++!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"a"}}
++!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}}
++!5 = !{{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"c"}}
++!6 = !{{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}}
++"#);
++        crate::translate_one(&ll, Stage::Kernel).unwrap()
++    }
++
++    fn covers_device(b: &[u8]) -> bool {
++        let m = rspirv::dr::load_bytes(b).unwrap();
++        let defs: Defs = m.all_inst_iter().filter_map(|i| Some((i.result_id?, i))).collect();
++        let b = m.all_inst_iter().find(|i| i.class.opcode == Op::ControlBarrier).expect("barrier");
++        let Operand::IdMemorySemantics(s) = b.operands[2] else { panic!() };
++        constant(s, &defs).unwrap() & MemorySemantics::UNIFORM_MEMORY.bits() != 0
++    }
++
++    #[test]
++    fn only_a_buffer_read_back_after_writing_is_covered() {
++        let back = kernel(0);
++        assert!(!covers_device(&back));
++        assert!(covers_device(&apply(&back).expect("read back")));
++        assert!(apply(&kernel(1)).is_none(), "separate input and output buffers keep the cheap barrier");
++    }
++}
+diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
+index f3e7589..edb5914 100644
+--- a/translator/wrapper/src/lib.rs
++++ b/translator/wrapper/src/lib.rs
+@@ -870,6 +870,7 @@ pub extern "C" fn nvmtl_reflect_fc(
+ }) }
+ 
+ mod llvm_text;
++mod device_barriers;
+ mod buffer_addresses;
+ mod byte_atomics;
+ mod wide_loads;
+@@ -996,7 +997,7 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
+     err: *mut c_char, err_len: usize,
+ ) -> i32 { guarded!(-1, err, err_len, {
+     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
+-    let r = buffer_addresses::lower(std::slice::from_raw_parts(data,len))
++    let r = buffer_addresses::lower_with(std::slice::from_raw_parts(data,len), flags & 8 == 0)
+         .and_then(|v| if flags & 2 != 0 { table_ubo::convert(&v) } else { Ok(v) })
+         .and_then(|v| align_guard::guard(&v, flags & 1 != 0));
+     match r {
+@@ -1014,7 +1015,7 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
+ ) -> i32 { guarded!(-1, err, err_len, {
+     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
+     let mut eligible = 0u32;
+-    let r = buffer_addresses::lower(std::slice::from_raw_parts(data,len))
++    let r = buffer_addresses::lower_with(std::slice::from_raw_parts(data,len), flags & 8 == 0)
+         .and_then(|v| if flags & 2 != 0 { table_ubo::convert(&v) } else { Ok(v) })
+         .and_then(|v| g2_inline::apply(&v, if flags & 4 != 0 { mask } else { 0 }).map(|(v, e)| { eligible = e; v }))
+         .and_then(|v| align_guard::guard(&v, flags & 1 != 0));

@@ -1,0 +1,210 @@
+diff --git a/plugin/NVMTLDevice_contract.m b/plugin/NVMTLDevice_contract.m
+index 742c6de..f56102c 100644
+--- a/plugin/NVMTLDevice_contract.m
++++ b/plugin/NVMTLDevice_contract.m
+@@ -65,6 +65,11 @@ - (id)newBufferWithBytesNoCopy:(void *)a0 length:(NSUInteger)a1 options:(NSUInte
+     // every one of those accesses crossed PCIe: those workloads ran at 0.4-12% of the same card under OpenCL on
+     // Windows, while the two whose buffers are all large (Horizon, Fluid) ran at 64-82%.
+     // NVMTL_MANAGED_VRAM_MIN=<bytes> sets the floor (1048576 restores the old behaviour).
++    // The caller's pages would be read over PCIe x4 on an MX250: its buffers keep their copies, and only surfaces are
++    // imported. NVMTL_NOCOPY_IMPORT=1/0 overrides.
++    uint32_t nvmtl_vk_sm_count(void);
++    static int import = -1;
++    if (import < 0) { const char *e = getenv("NVMTL_NOCOPY_IMPORT"); import = e ? e[0] == '1' : !(nvmtl_vk_sm_count() && nvmtl_vk_sm_count() <= 8); }
+     static NSUInteger vramMin = NSUIntegerMax;
+     if (vramMin == NSUIntegerMax) {
+         const char *e = getenv("NVMTL_MANAGED_VRAM_MIN");
+@@ -72,7 +77,7 @@ - (id)newBufferWithBytesNoCopy:(void *)a0 length:(NSUInteger)a1 options:(NSUInte
+         nvlog("newBufferWithBytesNoCopy: managed buffers from %lu bytes get a VRAM copy (NVMTL_MANAGED_VRAM_MIN=%s)",
+               (unsigned long)vramMin, e ? e : "unset");
+     }
+-    if (sm == MTLStorageModeManaged && a1 >= vramMin && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
++    if (sm == MTLStorageModeManaged && a1 >= vramMin && import && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
+         if (nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0) {
+             [b didModifyRange:NSMakeRange(0, a1)];
+             { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes -> VRAM copy, caller's pages are the shadow", (unsigned long)a1); }
+@@ -107,7 +112,7 @@ - (id)newBufferWithBytesNoCopy:(void *)a0 length:(NSUInteger)a1 options:(NSUInte
+             nvlog("newBufferWithBytesNoCopy: managed %lu bytes: VRAM copy refused - the system-memory copy", (unsigned long)a1);
+         }
+     }
+-    if (nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
++    if (import && nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
+         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
+         return b;
+     }
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 1533b93..66a07f6 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -12,6 +12,7 @@ @interface NVMTLSubmissionPart : NSObject {
+ @public
+     nvk_cmdbuf commands;
+     NSSet *resources, *surfaces;
++    NSMapTable *prereads;   // surface texture -> the serial of its copy recorded at the end of commands
+     NSArray *scratch;
+     id waitEvent, signalEvent;
+     uint64_t value;
+@@ -372,6 +373,12 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+     if (!_parts) _parts = [NSMutableArray new];
+     nvmtl_g79_flush(self);
+     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
++    if (!restart && _c.cb) for (NVMTLTexture *t in _surfDirty) {
++        const uint64_t serial = [t nvmtlPreread:&_c];
++        if (!serial) continue;
++        if (!part->prereads) part->prereads = [NSMapTable strongToStrongObjectsMapTable];
++        [part->prereads setObject:@(serial) forKey:t];
++    }
+     part->commands = _c;
+     memset(&_c, 0, sizeof(_c));
+     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
+@@ -780,7 +787,7 @@ - (BOOL)nvmtlAdvancePart {
+             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
+             // surface work below, which takes the surface's own lock
+             NSMutableArray *settled = [NSMutableArray new];
+-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
++            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOutPreread:[[part->prereads objectForKey:texture] unsignedLongLongValue]]) published = NO;
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index e2d9d95..bb85995 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -58,6 +58,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
+   uint32_t _baseSlice, _baseLevel;
+   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
+   nvk_buffer _vramBuf; BOOL _vramOn;
++  nvk_buffer _preread; size_t _prereadRow; uint64_t _prereadSerial; BOOL _prereadDirect, _prereadAgain;   // the last readback recorded with a command buffer (nvmtlPreread:)
+   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
+   BOOL _stex;
+   uint64_t _resid;
+@@ -69,6 +70,8 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
+ - (void *)nvsampleview;
+ - (void)nvmtlSurfaceIn;
+ - (BOOL)nvmtlSurfaceOut;
++- (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c;
++- (BOOL)nvmtlSurfaceOutPreread:(uint64_t)serial;
+ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
+ @end
+ @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 3cadb0e..6f030a5 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1571,6 +1571,7 @@ - (void)dealloc {
+     if (_y422Surf) { CFRelease(_y422Surf); _y422Surf = NULL; }
+     if (!_parent && _vramOn) { if (!nvmtl_ic_put(&_vramBuf)) nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
+     if (!_parent) nvmtl_vk_host_pages_drop(&_hostPages);
++    if (!_parent && _preread.buf) nvmtl_vk_buffer_destroy(&_preread);
+     if (_surfOwned && _surf) CFRelease(_surf);
+     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
+                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
+@@ -1731,6 +1732,29 @@ - (void)nvmtlSurfaceIn {
+     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
+     }
+ }
++// A private image of a surface, copied out with the command buffer that drew it. Returns the copy's serial, 0 when the
++// surface is copied out after the fence as before. NVMTL_PREREAD=0 turns it off.
++- (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c {
++    static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_PREREAD"); on = !(e && e[0] == '0'); }
++    static _Atomic uint64_t serial;
++    NVMTLTexture *r = _parent ? _parent : self;
++    if (!on || !r->_surf || r->_vramOn || r->_y422Surf) return 0;
++    // No surface monitor here: commit holds the command-buffer class lock. A surface keeps its size, so the staging
++    // buffer is made once; a copy recorded before this one is published has an older serial and is read back again.
++    const size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
++    // A texture drawn once (a new wrapper of the surface every frame) is not worth its own staging memory.
++    if (!r->_prereadAgain) { r->_prereadAgain = YES; return 0; }
++    if (![r nvmtlSurfaceCopyable]) return 0;
++    // Straight into the surface when its pages can be imported; only the lock that moves the seed is left for later.
++    // The base address stays valid without a lock; the import keeps the pages wired.
++    uint8_t *start = IOSurfaceGetBaseAddress(r->_surf), *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
++    r->_prereadDirect = nvmtl_surfout_import() && !nvmtl_vk_cmd_image_preread_host(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages);
++    if (!r->_prereadDirect && nvmtl_vk_cmd_image_preread(c, &r->_i, row, &r->_preread)) return 0;
++    r->_prereadRow = row;
++    return r->_prereadSerial = atomic_fetch_add(&serial, 1) + 1;
++}
++static __thread uint64_t t_preread;   // the serial of the copy the part being published made
++- (BOOL)nvmtlSurfaceOutPreread:(uint64_t)serial { t_preread = serial; const BOOL ok = [self nvmtlSurfaceOutDirtied:NO]; t_preread = 0; return ok; }
+ - (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
+ // A re-mark after the commit's (nvmtlSurfaceOutDirtied:) that found the accelerator lock taken is retried here, off the
+ // completion thread: a CPU lock that paged the surface off between the commit's two marks would otherwise leave its
+@@ -1785,7 +1809,10 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+     int rc = -1;
+-    if (base && row && nvmtl_surfout_import()) {
++    if (base && t_preread && t_preread == r->_prereadSerial && row == r->_prereadRow) {
++        // one memcpy of all rows: long copies bypass the cache
++        if (!r->_prereadDirect) memcpy(base, r->_preread.map, (size_t)(r->_i.h - 1) * row + (size_t)r->_i.w * r->_i.bpp); rc = 0;
++    } else if (base && row && nvmtl_surfout_import()) {
+         const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+         nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
+         rc = nvmtl_vk_image_read_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index c1a096d..a015738 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -9559,6 +9559,47 @@ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_byte
+     for (uint32_t y = 0; y < rows; y++) memcpy((uint8_t *)dst + y * row_bytes, src + (size_t)y * cols * bpp, (size_t)cols * bpp);
+     return 0;
+ }
++// The same readback recorded into the command buffer that drew the image. Submitted on its own after that one finished,
++// it queues behind the frames already submitted, so each present waited for the next frame's rendering.
++static void nvmtl_cmd_preread(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, size_t bpp, nvk_buffer *dst)
++{
++    VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
++        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
++        (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, { nvmtl_barrier_aspect(img), 0, 1, 0, 1 } };
++    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toSrc);
++    img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
++    pvkCmdCopyImageToBuffer(c->cb, img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkBuffer)dst->buf, 1, &bic);
++    VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
++    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, NULL, 0, NULL);
++}
++int nvmtl_vk_cmd_image_preread(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, nvk_buffer *stage)
++{
++    const size_t bpp = img->bpp ? img->bpp : 4, need = (size_t)img->h * row_bytes;
++    if (!c->cb || !img->img || img->bw > 1 || img->bh > 1 || img->samples > 1 || !need || row_bytes % bpp || row_bytes < (size_t)img->w * bpp) return -1;
++    if (stage->buf && stage->size < need) { nvmtl_vk_buffer_destroy(stage); memset(stage, 0, sizeof *stage); }
++    if (!stage->buf && nvmtl_vk_buffer_create(need, 1, stage)) { memset(stage, 0, sizeof *stage); return -1; }
++    if (!stage->map) return -1;
++    nvmtl_cmd_preread(c, img, row_bytes, bpp, stage);
++    return 0;
++}
++int nvmtl_vk_cmd_image_preread_host(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache)
++{
++    const size_t bpp = img->bpp ? img->bpp : 4;
++    if (!g_host_import || !c->cb || !img->img || img->bw > 1 || img->bh > 1 || img->samples > 1 || !img->h || row_bytes % bpp || row_bytes < (size_t)img->w * bpp) return -1;
++    if (g_host_align) bytes &= ~(g_host_align - 1);   // never import past the surface's allocation
++    if ((size_t)(img->h - 1) * row_bytes + (size_t)img->w * bpp > bytes) return -1;
++    if (!cache->buf || cache->map != base || cache->size != bytes) {
++        // only pages that stay imported: the GPU still writes them when this returns
++        if (cache->buf) return -1;
++        if (atomic_fetch_add(&g_host_pages_kept, (uint64_t)bytes) + bytes > nvmtl_host_pages_cap() || nvmtl_vk_buffer_import_host(base, bytes, cache)) {
++            atomic_fetch_sub(&g_host_pages_kept, (uint64_t)bytes); memset(cache, 0, sizeof *cache); return -1;
++        }
++    }
++    nvmtl_cmd_preread(c, img, row_bytes, bpp, cache);
++    return 0;
++}
+ // The readback counterpart of nvmtl_vk_image_write_host: the GPU copies the image straight into the surface's own
+ // pages (imported as a buffer), so a surface without family VRAM (a 256 MB BAR1 that is full refuses whole windows)
+ // costs one copy on the GPU instead of a copy into the staging buffer plus a CPU memcpy of every row.
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index ca75480..a23ac9e 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -347,6 +347,10 @@ extern void (*nvmtl_pre_submit_hook)(void);
+ int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
+ int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
+ int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
++/* Records the copy of a whole colour image into stage (tightly stored rows of row_bytes) at the end of c. Non-zero: not possible. */
++int  nvmtl_vk_cmd_image_preread(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, nvk_buffer *stage);
++/* The same straight into the surface's own pages: bytes at base, imported once into cache. */
++int  nvmtl_vk_cmd_image_preread_host(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache);
+ int  nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
+ void nvmtl_vk_host_pages_drop(nvk_buffer *cache);
+ /* The surface and cookie the next host-page copy on this thread belongs to (cookie 0 = none): lets wrappers of one surface share an import (NVMTL_HOST_PAGES_SHARE=1). */

@@ -1,0 +1,37 @@
+{
+  "arch": "x86_64",
+  "archive-format": "darwin",
+  "binary-format": "mach-o",
+  "cpu": "penryn",
+  "data-layout": "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+  "disable-redzone": true,
+  "dynamic-linking": false,
+  "executables": false,
+  "features": "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float",
+  "frame-pointer": "always",
+  "has-thread-local": false,
+  "is-like-darwin": true,
+  "linker-flavor": "darwin-cc",
+  "linker-is-gnu": false,
+  "lld-flavor": "darwin",
+  "llvm-target": "x86_64-apple-macosx",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "XNU kext code for macOS 15 x86_64 (clang -mkernel equivalent)",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "os": "macos",
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "rustc-abi": "softfloat",
+  "stack-probes": {
+    "kind": "inline"
+  },
+  "target-family": [
+    "unix"
+  ],
+  "target-pointer-width": 64,
+  "vendor": "apple"
+}

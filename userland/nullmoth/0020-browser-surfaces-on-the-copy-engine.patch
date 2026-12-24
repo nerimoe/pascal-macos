@@ -1,0 +1,17 @@
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index be9fc8b..587bcb0 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1977,7 +1977,11 @@ - (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c presented:(BOOL)presented {
+     // Straight into the surface when its pages can be imported; only the lock that moves the seed is left for later.
+     // The base address stays valid without a lock; the import keeps the pages wired.
+     uint8_t *start = IOSurfaceGetBaseAddress(r->_surf), *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+-    r->_prereadQueue = presented && nvmtl_surfout_import() && !nvmtl_vk_copyq_prepare(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages);
++    // Browsers show surfaces without a drawable (Chrome: the window in strips of 2624x352). From 1 MB they leave on the copy
++    // engine too, while graphics draws the next one; smaller ones are not worth a copy channel. NVMTL_COPY_SURFACES=0: drawables only.
++    static int surfaces = -1; if (surfaces < 0) { const char *e = getenv("NVMTL_COPY_SURFACES"); surfaces = !(e && e[0] == '0'); }
++    const BOOL queue = presented || (surfaces && (size_t)r->_i.h * row >= (1u << 20));
++    r->_prereadQueue = queue && nvmtl_surfout_import() && !nvmtl_vk_copyq_prepare(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages);
+     r->_prereadDirect = r->_prereadQueue || (nvmtl_surfout_import() && !nvmtl_vk_cmd_image_preread_host(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages));
+     if (!r->_prereadDirect && nvmtl_vk_cmd_image_preread(c, &r->_i, row, &r->_preread)) return 0;
+     if (nvmtl_probe_on()) { static _Atomic uint64_t n[3]; const int m = r->_prereadQueue ? 0 : r->_prereadDirect ? 1 : 2; const uint64_t k = ++n[m];

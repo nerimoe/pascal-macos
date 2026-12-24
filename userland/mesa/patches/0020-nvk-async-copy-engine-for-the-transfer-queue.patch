@@ -1,0 +1,22 @@
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -102,6 +102,8 @@
+ 
+ enum nvkmd_engines {
+    NVKMD_ENGINE_COPY    = 1 << 0,
++   /* with COPY alone: a copy engine that runs beside graphics (pascal) */
++   NVKMD_ENGINE_ASYNC   = 1 << 12,
+    NVKMD_ENGINE_2D      = 1 << 1,
+    NVKMD_ENGINE_3D      = 1 << 2,
+    NVKMD_ENGINE_M2MF    = 1 << 3,
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -431,6 +431,8 @@
+ 
+    if (queue->engines) {
+       result = nvkmd_dev_create_ctx(dev->nvkmd, &dev->vk.base,
++                                    queue->engines == NVKMD_ENGINE_COPY ?
++                                    NVKMD_ENGINE_COPY | NVKMD_ENGINE_ASYNC :
+                                     queue->engines, &queue->exec_ctx);
+       if (result != VK_SUCCESS)
+          goto fail_init;

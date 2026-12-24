@@ -1,0 +1,70 @@
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -278,6 +278,31 @@
+       P_NV9097_SET_COLOR_COMPRESSION(p, i, ENABLE_TRUE);
+ 
+    P_IMMD(p, NV9097, SET_CT_SELECT, { .target_count = 1 });
++
++   /* Tiled caching: the rasterizer works through the layers of one screen
++    * tile before it moves on, so that they blend in L2 instead of DRAM.  On a
++    * GP108 (50 GB/s) blended layers get three times as fast.  NVIDIA does not
++    * document these methods; the names are deko3d's, the values the defaults
++    * from gp108/gr/sw_method_init.bin.  Measured: smaller tiles are no
++    * better, larger ones much worse for textured layers.
++    */
++   const char *tiled = getenv("NVK_TILED");
++   if (pdev->info.cls_eng3d >= MAXWELL_B && pdev->info.cls_eng3d < VOLTA_A &&
++       (tiled == NULL || tiled[0] != '0')) {
++      static const uint32_t mthds[][2] = {
++         { 0x0f64, 64 | 64 << 16 }, /* TiledCacheTileSize */
++         { 0x0f68, 0x00002212 },    /* TiledCacheUnknownConfig0 */
++         { 0x0f6c, 0x08080203 },    /* TiledCacheUnknownConfig1 */
++         { 0x0f70, 0x00080001 },    /* TiledCacheUnknownConfig3 */
++         { 0x1108, 0x00000008 },    /* TiledCacheUnknownConfig2 */
++         { 0x1134, 0 },             /* TiledCacheUnkFeatureEnable */
++         { 0x0f60, 1 },             /* TiledCacheEnable */
++      };
++      for (unsigned i = 0; i < ARRAY_SIZE(mthds); i++) {
++         __push_mthd_size(p, SUBC_NV9097, mthds[i][0], 0);
++         nv_push_val(p, mthds[i][0], mthds[i][1]);
++      }
++   }
+ 
+    /* TODO: The proprietary driver set method 0x15b4 to 0
+     * and the golden ctx set it to 1 so we should probably unset it.
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -1661,8 +1661,13 @@
+    };
+ 
+    const nir_function_impl *main = nir_shader_get_entrypoint(nir);
+-   ctx.no_srgb = main && main->function->name &&
+-                 !strcmp(main->function->name, "main.plain");
++   /* Graphics shaders take the hardware's sRGB decoding as it is, like
++    * NVIDIA's driver: the correction more than doubles a simple textured
++    * fragment shader.
++    */
++   ctx.no_srgb = nir->info.stage != MESA_SHADER_COMPUTE ||
++                 (main && main->function->name &&
++                  !strcmp(main->function->name, "main.plain"));
+ 
+    nvk_unbound.hit = false;
+    assert(set_layout_count <= NVK_MAX_SETS);
+--- a/src/nouveau/compiler/nak_nir_algebraic.py
++++ b/src/nouveau/compiler/nak_nir_algebraic.py
+@@ -100,6 +100,15 @@
+             (('f2f32(contract)', (op + '(is_used_once)', (f2f16, 'a@32'))), (op, a)),
+     ]
+ 
++# Pascal and older compute half floats as f32 and convert around every
++# operation, at a quarter of the ALU rate.  Graphics shaders gain nothing from
++# the rounding in between.
++for f2f16 in ['f2f16_rtz', 'f2f16_rtne', 'f2f16']:
++    algebraic_lowering += [
++        (('f2f32', (f2f16, 'a@32')), a,
++            'nak->sm < 70 && (info->stage == MESA_SHADER_FRAGMENT || info->stage == MESA_SHADER_VERTEX)'),
++    ]
++
+ def main():
+     parser = argparse.ArgumentParser()
+     parser.add_argument('--out', required=True, help='Output file.')

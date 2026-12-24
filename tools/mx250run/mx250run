@@ -1,0 +1,16 @@
+#!/bin/bash
+# mx250run App.app|program [arguments]: run one program with the MX250 as its default GPU.
+# MTL_HUD_ENABLED=1 shows the frame-rate display (in Unity 6 games its numbers flicker: it draws after the frame is presented).
+here=$(cd "$(dirname "$0")" && pwd); t=${1%/}; [ -n "$t" ] || { echo "usage: mx250run App.app|program [arguments]"; exit 2; }; shift
+if [[ $t == */steamapps/common/* ]]; then   # a Steam game started directly needs its id, or it restarts through Steam
+  lib=${t%%/steamapps/common/*}/steamapps; dir=${t#*/steamapps/common/}; dir=${dir%%/*}
+  m=$(grep -lF "\"$dir\"" "$lib"/appmanifest_*.acf | head -1); id=${m##*_}; id=${id%.acf}
+  [ -n "$id" ] && export SteamAppId=$id SteamGameId=$id
+fi
+if [ -d "$t" ]; then
+  n=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$t/Contents/Info.plist") || exit 1
+  t="$t/Contents/MacOS/$n"
+fi
+[ -f "$here/mx250.dylib" ] || { echo "mx250.dylib is missing"; exit 1; }
+export MTL_HUD_ENABLED=${MTL_HUD_ENABLED:-0} DYLD_INSERT_LIBRARIES="$here/mx250.dylib"
+exec "$t" "$@"

@@ -1,0 +1,32 @@
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 9155d6d..8c3f0b0 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -7034,11 +7034,13 @@ - (void)nvmtlE78Barrier:(BOOL)indirect {
+ // width down to 32, each halved only while it stays a divisor, so the thread set and every grid position are
+ // unchanged. NVMTL_TG_RESHAPE=0 turns it off for an A/B run; =force skips the grid-only check, which only a test
+ // uses, to prove its probe sees a kernel that depends on its grouping.
++// Off on small GPUs: Pascal holds 64 warps per SM, and strips of one or two rows lose the rows a kernel shares with the
++// next line. On an MX250 a 13-tap vertical filter took 13.7 ms in 64x1 groups and 6.2 ms in 128x8.
+ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3], uint32_t out[3])
+ {
+     out[0] = l[0]; out[1] = l[1]; out[2] = l[2];
+     static int mode = -1;
+-    if (mode < 0) { const char *e = getenv("NVMTL_TG_RESHAPE"); mode = !e ? 1 : e[0] == '0' ? 0 : e[0] == 'f' ? 2 : 1; }
++    if (mode < 0) { const char *e = getenv("NVMTL_TG_RESHAPE"); mode = !e ? !nvmtl_nvconv_small_gpu() : e[0] == '0' ? 0 : e[0] == 'f' ? 2 : 1; }
+     if (!mode || !ps || l[0] * l[1] * l[2] <= 128) return;
+     if (mode == 2) ps->_gridOnly = 1;
+     if (!ps->_gridOnly) {
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 958d18c..820a6c3 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -6375,7 +6375,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
+     return 0;
+ }
+ 
+-#define NVMTL_DT_MAX 256
++#define NVMTL_DT_MAX 2048
+ struct nvmtl_dt_rec { char name[48]; uint32_t t[3], l[3]; };
+ static __thread const char *t_dt_label;
+ void nvmtl_vk_dispatch_label(const char *name) { t_dt_label = name; }

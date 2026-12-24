@@ -1,0 +1,15 @@
+--- a/src/nouveau/compiler/nak/sm50.rs	2026-12-09 01:54:12
++++ b/src/nouveau/compiler/nak/sm50.rs	2026-12-09 02:23:33
+@@ -312,7 +312,11 @@
+         let mut sched = BitMutView::new(&mut self.sched);
+ 
+         sched.set_field(0..4, deps.delay);
+-        sched.set_bit(4, deps.yld);
++        // The bit is inverted compared to Volta: 0 lets another warp issue
++        // next, 1 stays with this one.  Yielding everywhere is the fastest
++        // choice measured, and stalls from 12 cycles on, like a BAR's, are
++        // only valid with it.
++        sched.set_bit(4, false);
+         sched.set_field(5..8, deps.wr_bar().unwrap_or(7));
+         sched.set_field(8..11, deps.rd_bar().unwrap_or(7));
+         sched.set_field(11..17, deps.wt_bar_mask);

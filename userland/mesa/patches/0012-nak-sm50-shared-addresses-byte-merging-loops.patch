@@ -1,0 +1,917 @@
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/meson.build b/src/nouveau/compiler/meson.build
+--- a/src/nouveau/compiler/meson.build	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/meson.build	2026-12-07 23:16:59
+@@ -20,6 +20,8 @@
+   'nak_nir.c',
+   'nak_nir_flatten_loads.c',
+   'nak_nir_split_address.c',
++  'nak_nir_merge_bytes.c',
++  'nak_nir_loop_from_zero.c',
+   'nak_nir_lower_cf.c',
+   'nak_nir_lower_cmat.c',
+   'nak_nir_lower_fs_inputs.c',
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+--- a/src/nouveau/compiler/nak/api.rs	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak/api.rs	2026-12-07 23:03:40
+@@ -180,7 +180,7 @@
+         has_rotate32: dev.sm >= 32,
+         has_shfr32: dev.sm >= 32,
+         has_iadd3: dev.sm >= 70,
+-        has_imad32: dev.sm >= 50,
++        has_imad32: dev.sm >= 70, // below, nak_nir_algebraic.py fuses only products used once
+         has_sdot_4x8: dev.sm >= 70,
+         has_udot_4x8: dev.sm >= 70,
+         has_sudot_4x8: dev.sm >= 70,
+@@ -572,6 +572,10 @@
+     pass!(s, opt_lop);
+     pass!(s, opt_copy_prop);
+     pass!(s, opt_dce);
++    if std::env::var_os("NAK_NO_SHL_ADD").is_none() {
++        pass!(s, opt_shl_add);
++        pass!(s, opt_dce);
++    }
+     pass!(s, opt_out);
+     pass!(s, legalize);
+     pass!(s, opt_dce);
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/builder.rs b/src/nouveau/compiler/nak/builder.rs
+--- a/src/nouveau/compiler/nak/builder.rs	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak/builder.rs	2026-12-07 23:03:40
+@@ -385,6 +385,7 @@
+                 dst: dst.into(),
+                 srcs: [x, y],
+                 carry_out: Dst::None,
++                shift: 0,
+             });
+         }
+         dst
+@@ -440,6 +441,7 @@
+                 dst: dst[0].into(),
+                 srcs: [x0, y0],
+                 carry_out: carry.into(),
++                shift: 0,
+             });
+             self.push_op(OpIAdd2X {
+                 dst: dst[1].into(),
+@@ -519,6 +521,7 @@
+                 dst: dst.into(),
+                 srcs: [0.into(), i.ineg()],
+                 carry_out: Dst::None,
++                shift: 0,
+             });
+         }
+         dst
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/hw_tests.rs b/src/nouveau/compiler/nak/hw_tests.rs
+--- a/src/nouveau/compiler/nak/hw_tests.rs	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak/hw_tests.rs	2026-12-07 23:03:40
+@@ -375,6 +375,7 @@
+                     dst: dst.into(),
+                     carry_out: carry.into(),
+                     srcs: [u32::MAX.into(), data.into()],
++                    shift: 0,
+                 });
+                 src.src_ref = carry.into();
+                 fold_src.push(FoldData::Carry(false));
+@@ -619,6 +620,7 @@
+                 dst: Dst::None,
+                 carry_out: Dst::None,
+                 srcs: [0.into(), 0.into()],
++                shift: 0,
+             };
+             if i & 0x1 != 0 {
+                 op.srcs[0].src_mod = SrcMod::INeg;
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
+--- a/src/nouveau/compiler/nak/ir.rs	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak/ir.rs	2026-12-07 23:03:40
+@@ -3799,12 +3799,15 @@
+ 
+     #[src_type(I32)]
+     pub srcs: [Src; 2],
++
++    /// Left shift of srcs[0] before the addition (ISCADD, SM50 only)
++    pub shift: u8,
+ }
+ 
+ impl Foldable for OpIAdd2 {
+     fn fold(&self, _sm: &ShaderModelInfo, f: &mut OpFoldData<'_>) {
+         let srcs = [
+-            f.get_u32_src(self, &self.srcs[0]),
++            f.get_u32_src(self, &self.srcs[0]) << self.shift,
+             f.get_u32_src(self, &self.srcs[1]),
+         ];
+ 
+@@ -3826,6 +3829,9 @@
+ 
+ impl DisplayOp for OpIAdd2 {
+     fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        if self.shift != 0 {
++            return write!(f, "iscadd {} {} {}", self.srcs[0], self.shift, self.srcs[1]);
++        }
+         write!(f, "iadd2 {} {}", self.srcs[0], self.srcs[1])
+     }
+ }
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/legalize.rs b/src/nouveau/compiler/nak/legalize.rs
+--- a/src/nouveau/compiler/nak/legalize.rs	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak/legalize.rs	2026-12-07 23:03:40
+@@ -341,6 +341,7 @@
+                 dst: val.into(),
+                 carry_out: Dst::None,
+                 srcs: [Src::ZERO, old_src],
++                shift: 0,
+             });
+         }
+     }
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/lib.rs b/src/nouveau/compiler/nak/lib.rs
+--- a/src/nouveau/compiler/nak/lib.rs	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak/lib.rs	2026-12-07 23:03:40
+@@ -23,6 +23,7 @@
+ mod opt_lop;
+ mod opt_out;
+ mod opt_prmt;
++mod opt_shl_add;
+ mod opt_uniform_instrs;
+ mod qmd;
+ mod reg_tracker;
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/opt_shl_add.rs b/src/nouveau/compiler/nak/opt_shl_add.rs
+--- a/src/nouveau/compiler/nak/opt_shl_add.rs	1970-01-01 09:00:00
++++ b/src/nouveau/compiler/nak/opt_shl_add.rs	2026-12-07 23:03:40
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: MIT
++
++//! x << s followed by an addition is one instruction on Maxwell and Pascal.
++
++use crate::ir::*;
++use rustc_hash::FxHashMap;
++
++impl Shader<'_> {
++    pub fn opt_shl_add(&mut self) {
++        if !(50..70).contains(&self.sm.sm()) {
++            return;
++        }
++        for f in &mut self.functions {
++            let mut shl: FxHashMap<SSAValue, (Src, u8)> = Default::default();
++            for b in &f.blocks {
++                for instr in &b.instrs {
++                    let Op::Shl(op) = &instr.op else { continue };
++                    let (Dst::SSA(dst), Some(s)) = (&op.dst, op.shift.as_u32(SrcType::ALU)) else { continue };
++                    let is_gpr = matches!(op.src.as_ssa(), Some(v) if v.comps() == 1 && v[0].file() == RegFile::GPR);
++                    if instr.pred.is_true() && is_gpr && (1..32).contains(&s) {
++                        shl.insert(dst[0], (op.src.clone(), s as u8));
++                    }
++                }
++            }
++            if shl.is_empty() {
++                continue;
++            }
++            for b in &mut f.blocks {
++                for instr in &mut b.instrs {
++                    let Op::IAdd2(op) = &mut instr.op else { continue };
++                    if op.shift != 0 || !op.srcs.iter().all(|s| s.src_mod.is_none()) {
++                        continue;
++                    }
++                    for i in 0..2 {
++                        let Some(v) = op.srcs[i].as_ssa() else { continue };
++                        let Some((x, s)) = shl.get(&v[0]) else { continue };
++                        // A large immediate would need a register of its own
++                        if op.srcs[1 - i].as_u32(SrcType::I32).is_some_and(|k| k != 0 && (k as i32) << 12 >> 12 != k as i32) {
++                            continue;
++                        }
++                        let other = op.srcs[1 - i].clone();
++                        op.srcs = [x.clone(), other];
++                        op.shift = *s;
++                        break;
++                    }
++                }
++            }
++        }
++    }
++}
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/sm20.rs b/src/nouveau/compiler/nak/sm20.rs
+--- a/src/nouveau/compiler/nak/sm20.rs	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak/sm20.rs	2026-12-07 23:03:40
+@@ -1110,6 +1110,7 @@
+     }
+ 
+     fn encode(&self, e: &mut SM20Encoder<'_>) {
++        assert!(self.shift == 0);
+         assert!(self.srcs[0].is_unmodified() || self.srcs[1].is_unmodified());
+ 
+         if let Some(imm32) = self.srcs[1].as_imm_not_i20() {
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/sm32.rs b/src/nouveau/compiler/nak/sm32.rs
+--- a/src/nouveau/compiler/nak/sm32.rs	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak/sm32.rs	2026-12-07 23:03:40
+@@ -1109,6 +1109,7 @@
+     }
+ 
+     fn encode(&self, e: &mut SM32Encoder<'_>) {
++        assert!(self.shift == 0);
+         // Hardware requires at least one of these be unmodified.  Otherwise, it
+         // encodes as iadd.po which isn't what we want.
+         assert!(
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak/sm50.rs b/src/nouveau/compiler/nak/sm50.rs
+--- a/src/nouveau/compiler/nak/sm50.rs	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak/sm50.rs	2026-12-07 23:03:40
+@@ -1303,6 +1303,12 @@
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         use RegFile::GPR;
+         let [src0, src1] = &mut self.srcs;
++        if self.shift != 0 {
++            b.copy_alu_src_if_not_reg(src0, GPR, SrcType::I32);
++            b.copy_alu_src_if_i20_overflow(src1, GPR, SrcType::I32);
++            b.copy_alu_src_if_ineg_imm(src1, GPR, SrcType::I32);
++            return;
++        }
+         swap_srcs_if_not_reg(src0, src1, GPR);
+         if src0.src_mod.is_ineg() && src1.src_mod.is_ineg() {
+             assert!(self.carry_out.is_none());
+@@ -1325,7 +1331,29 @@
+             dst => panic!("Invalid iadd carry_out: {dst}"),
+         };
+ 
+-        if let Some(imm32) = self.srcs[1].as_imm_not_i20() {
++        if self.shift != 0 {
++            // ISCADD: bits 48 and 49 negate, 47 sets the carry
++            match &self.srcs[1].src_ref {
++                SrcRef::Zero | SrcRef::Reg(_) => {
++                    e.set_opcode(0x5c18);
++                    e.set_reg_ineg_src(20..28, 48, &self.srcs[1]);
++                }
++                SrcRef::Imm32(imm32) => {
++                    e.set_opcode(0x3818);
++                    e.set_src_imm_i20(20..39, 56, *imm32);
++                    assert!(self.srcs[1].is_unmodified());
++                }
++                SrcRef::CBuf(_) => {
++                    e.set_opcode(0x4c18);
++                    e.set_cb_ineg_src(20..39, 48, &self.srcs[1]);
++                }
++                src => panic!("Invalid iscadd src1: {src}"),
++            }
++            e.set_dst(&self.dst);
++            e.set_reg_ineg_src(8..16, 49, &self.srcs[0]);
++            e.set_field(39..44, self.shift);
++            e.set_bit(47, carry_out);
++        } else if let Some(imm32) = self.srcs[1].as_imm_not_i20() {
+             e.set_opcode(0x1c00);
+ 
+             e.set_dst(&self.dst);
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak_nir.c	2026-12-07 23:31:32
+@@ -2536,6 +2536,10 @@
+               (unsigned)nvmtl_raw_selected_nir(nir),
+               (unsigned)raw_pressure, nvmtl_raw_budget(nir));
+    }
++   if (nak->sm >= 50 && nak->sm < 70 && !getenv("NAK_NO_LOOP_ZERO")) {
++      for (unsigned i = 0; i < 4 && OPT(nir, nak_nir_loop_from_zero); i++)
++         nak_optimize_nir(nir, nak);
++   }
+    if (!raw_pressure && OPT(nir, nak_cg_punroll, nak->sm))
+       nak_optimize_nir(nir, nak);
+ 
+@@ -2598,12 +2602,16 @@
+                           nir_var_shader_temp;
+    vectorize_opts.callback = nak_mem_vectorize_cb;
+    vectorize_opts.robust_modes = robust2_modes;
++   if (nak->sm >= 50 && nak->sm < 70 && !getenv("NAK_NO_SHARE_ADDR") && OPT(nir, nak_nir_share_addresses))
++      nak_optimize_nir(nir, nak);
+    if (!getenv("NAK_NO_SPLIT_ADDR") && OPT(nir, nak_nir_split_address)) {
+       OPT(nir, nir_opt_constant_folding);
+       OPT(nir, nir_opt_cse);
+       OPT(nir, nir_opt_dce);
+    }
+    OPT(nir, nir_opt_load_store_vectorize, &vectorize_opts);
++   if (nak->sm >= 50 && nak->sm < 70 && !getenv("NAK_NO_MERGE_BYTES"))
++      OPT(nir, nak_nir_merge_bytes);
+ 
+    nir_lower_mem_access_bit_sizes_options mem_bit_size_options = {
+       .modes = nir_var_mem_constant | nir_var_mem_ubo | nir_var_mem_generic |
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak_nir_algebraic.py b/src/nouveau/compiler/nak_nir_algebraic.py
+--- a/src/nouveau/compiler/nak_nir_algebraic.py	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak_nir_algebraic.py	2026-12-07 23:03:40
+@@ -51,6 +51,9 @@
+     (('iadd', ('ineg(is_only_used_by_iadd)', ('iadd(is_used_once)', 'a(is_not_const)', 'b(is_not_const)')), '#c'),
+         ('iadd3', ('ineg', a), c, ('ineg', b)), 'options->has_iadd3'),
+ 
++    # Three instructions there, so a product with other uses is not worth computing again
++    (('iadd@32', ('imul(is_used_once)', a, b), c), ('imad', a, b, c), 'nak->sm >= 50 && nak->sm < 70'),
++
+     (('iadd', 'a@32', ('ishl', 'b@32', '#s@32')),
+         ('lea_nv', a, b, s), 'nak->sm >= 70'),
+     (('iadd', 'a@64', ('ishl', 'b@64', '#s@32')),
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak_nir_loop_from_zero.c b/src/nouveau/compiler/nak_nir_loop_from_zero.c
+--- a/src/nouveau/compiler/nak_nir_loop_from_zero.c	1970-01-01 09:00:00
++++ b/src/nouveau/compiler/nak_nir_loop_from_zero.c	2026-12-07 23:20:45
+@@ -0,0 +1,183 @@
++/*
++ * for (i = x - 2; i <= x + 2; i++) runs five times whatever x is, but NIR's
++ * loop analysis wants a constant start.  Count from zero instead and make i
++ * the sum.  Signed comparisons and (in)equality only: x - 2 <= x + 2 is false
++ * for an unsigned x of 0 or 1.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "nak_private.h"
++#include "nir_builder.h"
++
++static nir_scalar
++strip_const(nir_scalar v, int64_t *K)
++{
++   *K = 0;
++   while (nir_scalar_is_alu(v) && nir_scalar_alu_op(v) == nir_op_iadd) {
++      const unsigned c = nir_scalar_is_const(nir_scalar_chase_alu_src(v, 0)) ? 0 : 1;
++      nir_scalar k = nir_scalar_chase_alu_src(v, c);
++      if (!nir_scalar_is_const(k))
++         break;
++      *K += nir_scalar_as_int(k);
++      v = nir_scalar_chase_alu_src(v, 1 - c);
++   }
++   return v;
++}
++
++static bool
++is_signed_cmp(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   return (alu->op == nir_op_ieq || alu->op == nir_op_ine || alu->op == nir_op_ilt || alu->op == nir_op_ige) &&
++          alu->def.num_components == 1 && nir_src_bit_size(alu->src[0].src) == 32;
++}
++
++static bool
++fold_cmp(nir_builder *b, nir_instr *instr, UNUSED void *data)
++{
++   if (!is_signed_cmp(instr))
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   int64_t k[2];
++   nir_scalar s[2];
++   for (unsigned i = 0; i < 2; i++)
++      s[i] = strip_const(nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i), &k[i]);
++   if (!nir_scalar_equal(s[0], s[1]) || nir_scalar_is_const(s[0]))
++      return false;
++   const bool r = alu->op == nir_op_ieq ? k[0] == k[1] : alu->op == nir_op_ine ? k[0] != k[1] :
++                  alu->op == nir_op_ilt ? k[0] < k[1] : k[0] >= k[1];
++   b->cursor = nir_before_instr(instr);
++   nir_def_replace(&alu->def, nir_imm_bool(b, r));
++   return true;
++}
++
++/* Is `def` only the condition of an if that breaks on `value`? */
++static bool
++breaks_on(nir_def *def, bool value)
++{
++   if (!list_is_singular(&def->uses))
++      return false;
++   nir_src *use = list_first_entry(&def->uses, nir_src, use_link);
++   if (!nir_src_is_if(use))
++      return false;
++   nir_if *nif = nir_src_use_if(use);
++   nir_block *block = value ? nir_if_first_then_block(nif) : nir_if_first_else_block(nif);
++   nir_instr *last = nir_block_last_instr(block);
++   return last && last->type == nir_instr_type_jump && nir_instr_as_jump(last)->type == nir_jump_break;
++}
++
++static bool
++from_zero(nir_function_impl *impl, nir_loop *loop)
++{
++   nir_block *header = nir_loop_first_block(loop);
++   nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
++   nir_foreach_phi_safe(phi, header) {
++      if (phi->def.num_components != 1 || phi->def.bit_size != 32 || exec_list_length(&phi->srcs) != 2)
++         continue;
++      nir_def *init = NULL, *next = NULL;
++      nir_block *latch = NULL;
++      nir_foreach_phi_src(src, phi) {
++         if (src->pred == before)
++            init = src->src.ssa;
++         else
++            next = src->src.ssa, latch = src->pred;
++      }
++      if (!init || !next || nir_def_is_const(init))
++         continue;
++      int64_t step, k0;
++      if (strip_const(nir_get_scalar(next, 0), &step).def != &phi->def || step == 0)
++         continue;
++      nir_scalar start = strip_const(nir_get_scalar(init, 0), &k0);
++
++      /* A comparison of i with start + constant? */
++      bool found = false;
++      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++         nir_foreach_instr(instr, block) {
++            if (!is_signed_cmp(instr))
++               continue;
++            for (unsigned i = 0; i < 2; i++) {
++               int64_t a, z;
++               nir_scalar d = nir_get_scalar(&nir_instr_as_alu(instr)->def, 0);
++               nir_scalar l = strip_const(nir_scalar_chase_alu_src(d, 1 - i), &z);
++               found |= strip_const(nir_scalar_chase_alu_src(d, i), &a).def == &phi->def &&
++                        nir_scalar_equal(l, start) && llabs(z - k0) <= 64 * llabs(step);
++            }
++         }
++      }
++      if (!found)
++         continue;
++
++      nir_builder b = nir_builder_at(nir_before_block_after_phis(header));
++      nir_phi_instr *count = nir_phi_instr_create(b.shader);
++      nir_def_init(&count->instr, &count->def, 1, 32);
++      nir_def *i = nir_iadd_imm(&b, nir_iadd(&b, nir_mov_scalar(&b, start), &count->def), k0);
++      b.cursor = nir_after_block_before_jump(before);
++      nir_phi_instr_add_src(count, before, nir_imm_int(&b, 0));
++      b.cursor = nir_after_block_before_jump(latch);
++      nir_phi_instr_add_src(count, latch, nir_iadd_imm(&b, &count->def, step));
++      nir_instr_insert_before(&phi->instr, &count->instr);
++      nir_def_rewrite_uses(&phi->def, i);
++
++      nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++         nir_foreach_instr_safe(instr, block) {
++            if (!is_signed_cmp(instr))
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            for (unsigned s = 0; s < 2; s++) {
++               int64_t a, z;
++               nir_scalar d = nir_get_scalar(&alu->def, 0);
++               nir_scalar l = strip_const(nir_scalar_chase_alu_src(d, 1 - s), &z);
++               nir_scalar v = strip_const(nir_scalar_chase_alu_src(d, s), &a);
++               nir_scalar sum = strip_const(nir_get_scalar(i, 0), &k0);
++               if (!nir_scalar_equal(v, sum) || !nir_scalar_equal(l, start))
++                  continue;
++               b.cursor = nir_before_instr(instr);
++               nir_def *c = &count->def;
++               nir_def *k = nir_imm_int(&b, z - a);
++               nir_op op = alu->op;
++               unsigned swap = s;
++               /* The trip count of an exit on == is not known to NIR */
++               if ((z - a) % step == 0 && (z - a) / step >= 0 && breaks_on(&alu->def, op == nir_op_ieq) &&
++                   (op == nir_op_ieq || op == nir_op_ine)) {
++                  op = op == nir_op_ieq ? nir_op_ige : nir_op_ilt;
++                  swap = step < 0;
++               }
++               nir_def_replace(&alu->def, nir_build_alu2(&b, op, swap ? k : c, swap ? c : k));
++               break;
++            }
++         }
++      }
++      return true;
++   }
++   return false;
++}
++
++static bool
++visit(nir_function_impl *impl, struct exec_list *list)
++{
++   bool progress = false;
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_if) {
++         progress |= visit(impl, &nir_cf_node_as_if(node)->then_list);
++         progress |= visit(impl, &nir_cf_node_as_if(node)->else_list);
++      } else if (node->type == nir_cf_node_loop) {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++         progress |= visit(impl, &loop->body);
++         if (!nir_loop_has_continue_construct(loop))
++            progress |= from_zero(impl, loop);
++      }
++   }
++   return progress;
++}
++
++bool
++nak_nir_loop_from_zero(nir_shader *nir)
++{
++   bool progress = false;
++   NIR_PASS(progress, nir, nir_shader_instructions_pass, fold_cmp, nir_metadata_control_flow, NULL);
++   nir_foreach_function_impl(impl, nir)
++      progress |= nir_progress(visit(impl, &impl->body), impl, nir_metadata_control_flow);
++   return progress;
++}
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak_nir_merge_bytes.c b/src/nouveau/compiler/nak_nir_merge_bytes.c
+--- a/src/nouveau/compiler/nak_nir_merge_bytes.c	1970-01-01 09:00:00
++++ b/src/nouveau/compiler/nak_nir_merge_bytes.c	2026-12-07 23:08:03
+@@ -0,0 +1,168 @@
++/*
++ * Four or more neighbouring 8-bit loads at an address of unknown alignment: read the aligned 32-bit words that hold them and shift.
++ * Every word read holds at least one wanted byte, so no new page is touched.
++ * A load costs about as much as ten ALU instructions on Maxwell and Pascal.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "nak_private.h"
++#include "nir_builder.h"
++
++#define MAX_LOADS 64
++
++struct small_load {
++   nir_intrinsic_instr *intr;
++   nir_def *base;
++   int64_t off;
++   bool done;
++};
++
++static void
++split_base(nir_intrinsic_instr *intr, struct small_load *l)
++{
++   nir_scalar a = nir_get_scalar(intr->src[0].ssa, 0);
++   l->intr = intr;
++   l->off = 0;
++   l->done = false;
++   while (nir_scalar_is_alu(a) && nir_scalar_alu_op(a) == nir_op_iadd) {
++      nir_scalar k = nir_scalar_chase_alu_src(a, 1);
++      if (!nir_scalar_is_const(k))
++         break;
++      l->off += nir_scalar_as_int(k);
++      a = nir_scalar_chase_alu_src(a, 0);
++   }
++   l->base = a.def->num_components == 1 ? a.def : NULL;
++}
++
++static bool
++merge_run(nir_builder *b, struct small_load *loads, unsigned n)
++{
++   bool progress = false;
++   for (unsigned i = 0; i < n; i++) {
++      if (loads[i].done || !loads[i].base)
++         continue;
++      /* The run of at most 8 bytes that starts at the lowest load left */
++      unsigned lo = i;
++      for (unsigned j = i; j < n; j++) {
++         if (!loads[j].done && loads[j].base == loads[i].base && loads[j].off < loads[lo].off)
++            lo = j;
++      }
++      const int64_t start = loads[lo].off;
++      unsigned mask = 0, count = 0;
++      for (unsigned j = i; j < n; j++) {
++         const int64_t d = loads[j].off - start;
++         if (!loads[j].done && loads[j].base == loads[i].base &&
++             d >= 0 && d < 8) {
++            mask |= 1u << d;
++            count++;
++         }
++      }
++      unsigned len = 0;
++      while (mask & (1u << len))
++         len++;
++      mask &= (1u << len) - 1;
++      count = 0;
++      for (unsigned j = i; j < n; j++) {
++         const int64_t d = loads[j].off - start;
++         count += !loads[j].done && loads[j].base == loads[i].base &&
++                  d >= 0 && d < len;
++      }
++      /* Words needed: the first byte's, the last byte's, and between them */
++      const unsigned words = len <= 5 ? 2 : 3;
++      if (count < words + 2) {
++         loads[lo].done = true;
++         i--; /* look again: `i` itself may still be open */
++         continue;
++      }
++
++      b->cursor = nir_before_instr(&loads[i].intr->instr);
++      enum gl_access_qualifier access = ~0;
++      for (unsigned j = i; j < n; j++)
++         access &= nir_intrinsic_access(loads[j].intr);
++      nir_def *first = nir_iadd_imm(b, loads[i].base, start);
++      nir_def *first32 = nir_unpack_64_2x32_split_x(b, first);
++      nir_def *shift = nir_iand_imm(b, nir_ishl_imm(b, first32, 3), 31);
++      nir_def *at[3] = {
++         nir_iand_imm(b, first, ~(uint64_t)3),
++         NULL,
++         nir_iand_imm(b, nir_iadd_imm(b, first, len - 1), ~(uint64_t)3),
++      };
++      at[1] = words == 2 ? at[2] : nir_iadd_imm(b, at[0], 4);
++      nir_def *w[3];
++      for (unsigned k = 0; k < words; k++)
++         w[k] = nir_load_global(b, 1, 32, at[k], .align_mul = 4, .access = access);
++      nir_def *part[2] = {
++         nir_unpack_64_2x32_split_x(b, nir_ushr(b, nir_pack_64_2x32_split(b, w[0], w[1]), shift)),
++         NULL,
++      };
++      if (len > 4) {
++         part[1] = words == 2 ? nir_ushr(b, w[1], shift)
++                              : nir_unpack_64_2x32_split_x(b, nir_ushr(b, nir_pack_64_2x32_split(b, w[1], w[2]), shift));
++      }
++      for (unsigned j = i; j < n; j++) {
++         const int64_t d = loads[j].off - start;
++         if (loads[j].done || loads[j].base != loads[i].base || d < 0 || d >= len)
++            continue;
++         nir_def *p = part[d / 4];
++         nir_def_replace(&loads[j].intr->def, nir_u2u8(b, nir_extract_u8_imm(b, p, d % 4)));
++         loads[j].done = true;
++      }
++      progress = true;
++      i--;
++   }
++   return progress;
++}
++
++static bool
++merge_bytes_impl(nir_function_impl *impl)
++{
++   bool progress = false;
++   nir_builder b = nir_builder_create(impl);
++   nir_foreach_block(block, impl) {
++      struct small_load loads[MAX_LOADS];
++      unsigned n = 0;
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type == nir_instr_type_call) {
++            progress |= merge_run(&b, loads, n);
++            n = 0;
++         }
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         switch (intr->intrinsic) {
++         case nir_intrinsic_load_global:
++         case nir_intrinsic_load_global_constant:
++            if (intr->def.num_components == 1 && intr->def.bit_size == 8 &&
++                !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
++               if (n == MAX_LOADS) {
++                  progress |= merge_run(&b, loads, n);
++                  n = 0;
++               }
++               split_base(intr, &loads[n++]);
++            }
++            break;
++         case nir_intrinsic_ldc_nv:
++         case nir_intrinsic_load_shared:
++            break;
++         default:
++            /* Stores, barriers, atomics: nothing moves across them */
++            if (!(nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_REORDER)) {
++               progress |= merge_run(&b, loads, n);
++               n = 0;
++            }
++            break;
++         }
++      }
++      progress |= merge_run(&b, loads, n);
++   }
++   return nir_progress(progress, impl, nir_metadata_control_flow);
++}
++
++bool
++nak_nir_merge_bytes(nir_shader *nir)
++{
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir)
++      progress |= merge_bytes_impl(impl);
++   return progress;
++}
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak_nir_split_address.c b/src/nouveau/compiler/nak_nir_split_address.c
+--- a/src/nouveau/compiler/nak_nir_split_address.c	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak_nir_split_address.c	2026-12-07 23:09:45
+@@ -49,3 +49,241 @@
+    _mesa_hash_table_destroy(ht, NULL);
+    return progress;
+ }
++
++/* ---- Pascal and Maxwell: one address for all neighbours ---- */
++
++/* v == x + K modulo 2^32, with x rebuilt without the constants inside it.
++ * Returns NULL for x == 0.
++ */
++static nir_def *
++split_const(nir_builder *b, nir_scalar v, uint32_t *K, unsigned depth)
++{
++   if (nir_scalar_is_const(v)) {
++      *K = nir_scalar_as_uint(v);
++      return NULL;
++   }
++   *K = 0;
++   nir_def *self = v.def->num_components == 1 ? v.def : NULL;
++   if (depth < 8 && nir_scalar_is_alu(v) && v.def->bit_size == 32) {
++      const nir_op op = nir_scalar_alu_op(v);
++      if (op == nir_op_iadd) {
++         uint32_t k0, k1;
++         nir_def *x0 = split_const(b, nir_scalar_chase_alu_src(v, 0), &k0, depth + 1);
++         nir_def *x1 = split_const(b, nir_scalar_chase_alu_src(v, 1), &k1, depth + 1);
++         if (k0 || k1) {
++            *K = k0 + k1;
++            return !x0 ? x1 : !x1 ? x0 : nir_iadd(b, x0, x1);
++         }
++      } else if (op == nir_op_ishl || op == nir_op_imul) {
++         nir_scalar c = nir_scalar_chase_alu_src(v, 1);
++         if (nir_scalar_is_const(c)) {
++            uint32_t k;
++            const uint32_t m = nir_scalar_as_uint(c);
++            nir_def *x = split_const(b, nir_scalar_chase_alu_src(v, 0), &k, depth + 1);
++            if (k) {
++               *K = op == nir_op_ishl ? k << (m & 31) : k * m;
++               return !x ? NULL : op == nir_op_ishl ? nir_ishl_imm(b, x, m & 31) : nir_imul_imm(b, x, m);
++            }
++         }
++      }
++   }
++   return self ? self : nir_mov_scalar(b, v);
++}
++
++static bool
++address_constant_last(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
++{
++   if (alu->op != nir_op_u2u64 || alu->def.num_components != 1 ||
++       nir_src_bit_size(alu->src[0].src) != 32)
++      return false;
++   nir_scalar v = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
++   /* Only the outer sum is constant already: nothing to move */
++   if (!nir_scalar_is_alu(v) || nir_scalar_alu_op(v) == nir_op_mov)
++      return false;
++   uint32_t K;
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *x = split_const(b, v, &K, 0);
++   if (!x || !K)
++      return false;
++   nir_src_rewrite(&alu->src[0].src, nir_iadd_imm(b, x, K));
++   alu->src[0].swizzle[0] = 0;
++   return true;
++}
++
++static nir_scalar
++address_base(nir_alu_instr *alu, uint32_t *K)
++{
++   nir_scalar v = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
++   *K = 0;
++   if (nir_scalar_is_alu(v) && nir_scalar_alu_op(v) == nir_op_iadd) {
++      nir_scalar k = nir_scalar_chase_alu_src(v, 1);
++      if (nir_scalar_is_const(k)) {
++         const int32_t s = nir_scalar_as_int(k);
++         if (s > -(1 << 22) && s < (1 << 22)) {
++            *K = s;
++            return nir_scalar_chase_alu_src(v, 0);
++         }
++      }
++   }
++   return v;
++}
++
++static bool
++is_address_ext(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   return alu->op == nir_op_u2u64 && alu->def.num_components == 1 &&
++          nir_src_bit_size(alu->src[0].src) == 32;
++}
++
++/* u2u64(x + K) becomes i2i64(x) + K where two or more accesses share x.  The
++ * offset that is used, x + K, lies inside a buffer, so it is below 2^31 less a
++ * few MiB on these GPUs and x is its signed difference to K.  x alone may well
++ * be "negative", as at the left end of a filter.
++ */
++static bool
++share_addresses(nir_function_impl *impl)
++{
++   struct hash_table *count = _mesa_pointer_hash_table_create(NULL);
++   bool progress = false;
++   for (unsigned pass = 0; pass < 2; pass++) {
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (!is_address_ext(instr))
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            uint32_t K;
++            nir_scalar x = address_base(alu, &K);
++            if (x.def->num_components != 1 || nir_scalar_is_const(x))
++               continue;
++            struct hash_entry *e = _mesa_hash_table_search(count, x.def);
++            if (pass == 0) {
++               if (e)
++                  e->data = (void *)((uintptr_t)e->data + 1);
++               else
++                  _mesa_hash_table_insert(count, x.def, (void *)(uintptr_t)1);
++            } else if (e && (uintptr_t)e->data >= 2) {
++               b.cursor = nir_before_instr(instr);
++               nir_def_replace(&alu->def, nir_iadd_imm(&b, nir_i2i64(&b, x.def), (int32_t)K));
++               progress = true;
++            }
++         }
++      }
++   }
++   _mesa_hash_table_destroy(count, NULL);
++   return nir_progress(progress, impl, nir_metadata_control_flow);
++}
++
++/* (y + 1) * w and (y - 1) * w next to y * w: one multiplication, then + w and
++ * - w.  A 32-bit multiplication takes three instructions here.
++ */
++static bool
++row_factors(nir_alu_instr *alu, unsigned s, nir_scalar *y, nir_scalar *w, int32_t *K)
++{
++   nir_scalar d = nir_get_scalar(&alu->def, 0);
++   *y = nir_scalar_chase_alu_src(d, s);
++   *w = nir_scalar_chase_alu_src(d, 1 - s);
++   *K = 0;
++   if (nir_scalar_is_const(*y) || nir_scalar_is_const(*w))
++      return false;
++   if (nir_scalar_is_alu(*y) && nir_scalar_alu_op(*y) == nir_op_iadd) {
++      nir_scalar k = nir_scalar_chase_alu_src(*y, 1);
++      if (nir_scalar_is_const(k)) {
++         *K = nir_scalar_as_int(k);
++         *y = nir_scalar_chase_alu_src(*y, 0);
++      }
++   }
++   return y->def->num_components == 1 && w->def->num_components == 1;
++}
++
++static bool
++share_row_products(nir_function_impl *impl)
++{
++   struct { nir_def *y, *w; unsigned n; } seen[64];
++   unsigned ns = 0;
++   bool progress = false;
++   for (unsigned pass = 0; pass < 2; pass++) {
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->op != nir_op_imul || alu->def.num_components != 1 || alu->def.bit_size != 32)
++               continue;
++            for (unsigned s = 0; s < 2; s++) {
++               nir_scalar y, w;
++               int32_t K;
++               if (!row_factors(alu, s, &y, &w, &K))
++                  continue;
++               unsigned i = 0;
++               while (i < ns && !(seen[i].y == y.def && seen[i].w == w.def))
++                  i++;
++               if (pass == 0) {
++                  if (i == ns && ns < ARRAY_SIZE(seen)) {
++                     seen[ns].y = y.def;
++                     seen[ns].w = w.def;
++                     seen[ns++].n = 0;
++                  }
++                  if (i < ns)
++                     seen[i].n++;
++                  continue;
++               }
++               if (i == ns || seen[i].n < 2 || K == 0 || K < -2 || K > 2)
++                  continue;
++               b.cursor = nir_before_instr(instr);
++               nir_def *p = nir_imul(&b, y.def, w.def);
++               nir_def *kw = K == 1 || K == -1 ? w.def : nir_ishl_imm(&b, w.def, 1);
++               nir_def_replace(&alu->def, K > 0 ? nir_iadd(&b, p, kw) : nir_isub(&b, p, kw));
++               progress = true;
++               break;
++            }
++         }
++      }
++   }
++   return nir_progress(progress, impl, nir_metadata_control_flow);
++}
++
++/* base + (x + K) becomes (base + x) + K, so that the neighbours show */
++static bool
++base_first(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
++{
++   if (alu->op != nir_op_iadd || alu->def.num_components != 1 || alu->def.bit_size != 64)
++      return false;
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar base = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
++      nir_scalar sum = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1 - i);
++      if (nir_scalar_is_const(base) || !nir_scalar_is_alu(sum) || nir_scalar_alu_op(sum) != nir_op_iadd)
++         continue;
++      nir_scalar k = nir_scalar_chase_alu_src(sum, 1);
++      if (!nir_scalar_is_const(k))
++         continue;
++      b->cursor = nir_before_instr(&alu->instr);
++      nir_def *lo = nir_iadd(b, nir_mov_scalar(b, base), nir_mov_scalar(b, nir_scalar_chase_alu_src(sum, 0)));
++      nir_def_replace(&alu->def, nir_iadd_imm(b, lo, nir_scalar_as_int(k)));
++      return true;
++   }
++   return false;
++}
++
++bool
++nak_nir_share_addresses(nir_shader *nir)
++{
++   bool progress = false;
++   NIR_PASS(progress, nir, nir_opt_cse);
++   nir_foreach_function_impl(impl, nir)
++      progress |= share_row_products(impl);
++   NIR_PASS(progress, nir, nir_shader_alu_pass, address_constant_last, nir_metadata_control_flow, NULL);
++   NIR_PASS(progress, nir, nir_opt_constant_folding);
++   NIR_PASS(progress, nir, nir_opt_cse);
++   NIR_PASS(progress, nir, nir_opt_dce);
++   nir_foreach_function_impl(impl, nir)
++      progress |= share_addresses(impl);
++   NIR_PASS(progress, nir, nir_shader_alu_pass, base_first, nir_metadata_control_flow, NULL);
++   NIR_PASS(progress, nir, nir_opt_copy_prop);
++   NIR_PASS(progress, nir, nir_opt_cse);
++   return progress;
++}
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a4/src/nouveau/compiler/nak_private.h b/src/nouveau/compiler/nak_private.h
+--- a/src/nouveau/compiler/nak_private.h	2026-12-07 23:32:05
++++ b/src/nouveau/compiler/nak_private.h	2026-12-07 23:16:59
+@@ -202,6 +202,9 @@
+ 
+ bool nak_nir_flatten_loads(nir_shader *nir);
+ bool nak_nir_split_address(nir_shader *nir);
++bool nak_nir_share_addresses(nir_shader *nir);
++bool nak_nir_merge_bytes(nir_shader *nir);
++bool nak_nir_loop_from_zero(nir_shader *nir);
+ bool nak_nir_lower_scan_reduce(nir_shader *shader, const struct nak_compiler *nak);
+ bool nak_nir_lower_tex(nir_shader *nir, const struct nak_compiler *nak);
+ bool nak_nir_lower_gs_intrinsics(nir_shader *shader);

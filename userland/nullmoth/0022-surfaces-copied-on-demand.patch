@@ -1,0 +1,182 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -374,6 +374,7 @@
+     if (!_parts) _parts = [NSMutableArray new];
+     nvmtl_g79_flush(self);
+     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
++    for (NVMTLTexture *t in _surfDirty) __atomic_store_n(&(t->_parent ?: t)->_lazyDirty, 0, __ATOMIC_RELEASE);   // drawn again: the copy left out before is this one's business
+     if (!restart && _c.cb) for (NVMTLTexture *t in _surfDirty) {
+         NVMTLTexture *r = t->_parent ?: t;
+         // A drawable that command buffers have presented is copied out by the one that presents it. The Metal HUD draws
+@@ -385,6 +386,7 @@
+         }
+         const uint64_t serial = [t nvmtlPreread:&_c presented:(_present && r == (_present->_parent ?: _present)) || r->_directShown];
+         if (!serial) continue;
++        if (r->_lazyDirty == serial) { if (!part->unshown) part->unshown = [NSMutableSet new]; [part->unshown addObject:t]; continue; }   // stays in VRAM until someone reads the surface
+         if (!part->prereads) part->prereads = [NSMapTable strongToStrongObjectsMapTable];
+         [part->prereads setObject:@(serial) forKey:t];
+     }
+@@ -410,6 +412,7 @@
+     for (NVMTLTexture *s in part->surfaces) {
+         if (s == drawable || !after) continue;
+         NVMTLTexture *r = s->_parent ? s->_parent : s;
++        if (r->_lazyDirty) continue;   // whoever is to read it waits for this command buffer (nvmtl_lazy_publish)
+         if (after == 1 || (r->_surf && !r->_vramOn && (after != 3 || IOSurfaceGetPlaneCount(r->_surf) > 1))) _scheduleAfterPublish = YES;
+     }
+     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
+@@ -598,6 +601,11 @@
+     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
+     if (!error) nvmtl_res2_cb_done(self);
+     [self nvmtlReleaseCapacity];
++}
++- (void)nvmtlWaitExecuted {   // without the app's handlers, which may need the calling thread
++    [_completionCondition lock];
++    while (!_completionReady) [_completionCondition wait];
++    [_completionCondition unlock];
+ }
+ - (void)nvmtlFinishCallbacks {
+     if (nvmtl_cbt_on() && _cbtSeq)
+@@ -904,6 +912,46 @@
+ }
+ @end
+ 
++// Copies out what nvmtl_lazy_wanted left in VRAM: waits for the command buffers that draw the surface, then for the copy.
++static void nvmtl_lazy_publish(NVMTLTexture *r) {
++    if (!__atomic_load_n(&r->_lazyDirty, __ATOMIC_ACQUIRE)) return;
++    NSMutableArray<NVMTLCommandBuffer *> *drawing = [NSMutableArray new];
++    @synchronized ([NVMTLCommandBuffer class]) {
++        id key = nvmtl_surface_writer_key(r);
++        for (id queue in nvmtl_surface_writers.keyEnumerator) {
++            NVMTLPendingSurfaceWrite *write = [[nvmtl_surface_writers objectForKey:queue] objectForKey:key]; NVMTLCommandBuffer *cb = write ? write->buffer : nil;
++            if (cb && !cb->_executionDone) [drawing addObject:cb];
++        }
++    }
++    for (NVMTLCommandBuffer *cb in drawing) [cb nvmtlWaitExecuted];
++    @synchronized (nvmtl_surface_sync(r)) {   // a second reader waits for the first one's copy
++        const uint64_t serial = __atomic_exchange_n(&r->_lazyDirty, 0, __ATOMIC_ACQ_REL);
++        if (!serial) return;
++        atomic_fetch_add(&g_lazy_late, 1);
++        // the copy engine takes it as its command buffer left it; sampled since then, it has another layout: read it back instead
++        if (![r nvmtlSurfaceOutPreread:r->_i.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? serial : 0]) nvlog("on-demand surfaces: surface %u could not be copied out", (unsigned)IOSurfaceGetID(r->_surf));
++    }
++}
++// For the process's loader (tools/mx250run/mx250.m). It must call NVMTLSurfaceWillBeRead before the surface leaves this
++// process or is locked by anyone but this plugin. how: 1 shown once (a layer commit), 2 kept by another process, 0 a CPU lock.
++__attribute__((visibility("default"))) int NVMTLSurfacesOnDemand(void) {
++    if (!nvmtl_async_commit_on() || nvmtl_lazy_share() <= 0) return 0;
++    os_unfair_lock_lock(&g_lazy_lock);
++    if (!g_lazy_tex) { g_lazy_tex = [NSMapTable strongToWeakObjectsMapTable]; g_lazy_pins = [NSMutableSet new]; }
++    os_unfair_lock_unlock(&g_lazy_lock);
++    if (!atomic_exchange(&g_lazy_on, 1)) nvlog("on-demand surfaces: ON, sizes shown less than %d%% of the time stay in VRAM", nvmtl_lazy_share());
++    return 1;
++}
++__attribute__((visibility("default"))) void NVMTLSurfaceWillBeRead(IOSurfaceRef s, int how) {
++    if (!s || !atomic_load(&g_lazy_on)) return;
++    NSNumber *key = @(IOSurfaceGetID(s));
++    os_unfair_lock_lock(&g_lazy_lock);
++    NVMTLTexture *r = [g_lazy_tex objectForKey:key];
++    if (how == 2) { [g_lazy_pins addObject:key]; if (r) r->_lazyPinned = YES; }
++    if (how && r && r->_lazyNew) { r->_lazyNew = NO; g_lazy_size[nvmtl_lazy_slot(nvmtl_lazy_size_of(r))].shown += 1; }
++    os_unfair_lock_unlock(&g_lazy_lock);
++    if (r) nvmtl_lazy_publish(r);
++}
+ static void nvmtl_pump_buffers_sync(void) {
+     @synchronized ([NVMTLCommandBuffer class]) {
+         if (nvmtl_pumping) return;
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -58,7 +58,9 @@
+   uint32_t _baseSlice, _baseLevel;
+   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
+   nvk_buffer _vramBuf; BOOL _vramOn;
+-  nvk_buffer _preread; size_t _prereadRow; uint64_t _prereadSerial; BOOL _prereadDirect, _prereadAgain, _presented, _prereadQueue, _directShown; unsigned _unshown; uint64_t _probeSeq;   // the last readback recorded with a command buffer (nvmtlPreread:)
++  nvk_buffer _preread; size_t _prereadRow; uint64_t _prereadSerial; BOOL _prereadDirect, _prereadAgain, _presented, _prereadQueue, _directShown; unsigned _unshown; uint64_t _probeSeq;
++  uint64_t _lazyDirty; BOOL _lazyReg, _lazyPinned, _lazyNew;   // on-demand surfaces (nvmtl_lazy_wanted): the copy that was left out
++    // the last readback recorded with a command buffer (nvmtlPreread:)
+   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
+   BOOL _stex;
+   uint64_t _resid;
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1778,6 +1778,7 @@
+ - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
+ - (NSUInteger)heapOffset { return _heapOffset; }
+ - (void)dealloc {
++    if (_lazyDirty && _surf && CFGetRetainCount(_surf) > 1) { const uint64_t s = _lazyDirty; _lazyDirty = 0; (void)[self nvmtlSurfaceOutPreread:s]; }   // the surface outlives its only up-to-date copy
+     // the heap slot goes back to the dummies BEFORE any view or buffer view it names is destroyed, so no slot ever
+     // holds the index of a dead view (NVK reissues a destroyed view's descriptor index to the next view created)
+     if (_resid) nvmtl_resid_texture_gone(_resid);
+@@ -1917,6 +1918,10 @@
+     if (_y422Surf) { [self nvmtlY422SurfaceIn]; return; }
+     NVMTLTexture *r = _parent ? _parent : self;
+     if (!r->_surf) return;
++    if (atomic_load(&g_lazy_on)) {   // another texture of this surface has its newest pixels in VRAM only
++        os_unfair_lock_lock(&g_lazy_lock); NVMTLTexture *o = [g_lazy_tex objectForKey:@(IOSurfaceGetID(r->_surf))]; os_unfair_lock_unlock(&g_lazy_lock);
++        if (o && o != r) nvmtl_lazy_publish(o);
++    }
+     @synchronized (nvmtl_surface_sync(r)) {
+     if (r->_clientWritten) nvmtl_busy_wait(r->_surf, r->_plane);
+     const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
+@@ -1960,7 +1965,37 @@
+     g_surfin_copy++; if (r->_vramOn) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
+     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
+     }
++}
++// Surfaces copied out on demand. A browser draws many surfaces only it reads itself: Chrome's raster tiles are all made so
++// that they could become layers, and with a backdrop blur on the page none of them does (800 MB/s over PCIe for nothing).
++// A process that tells us before anyone else reads a surface (tools/mx250run/mx250.m hooks the ways out: a Mach port or
++// XPC object of it, a CPU lock) turns this on with NVMTLSurfacesOnDemand. Surfaces of a size that is rarely shown then
++// stay in VRAM when drawn and are copied out by NVMTLSurfaceWillBeRead; sizes that usually are shown still leave at once.
++// NVMTL_LAZY_SHARE=N: below N percent shown counts as rarely (default 5, 0 = off).
++static _Atomic int g_lazy_on; static os_unfair_lock g_lazy_lock = OS_UNFAIR_LOCK_INIT;
++static NSMapTable *g_lazy_tex; static NSMutableSet *g_lazy_pins;   // surface id -> the texture that draws it; ids other processes keep
++static struct { uint64_t size; float drawn, shown; } g_lazy_size[64];
++static _Atomic unsigned long long g_lazy_left, g_lazy_late;
++static int nvmtl_lazy_share(void) { static int n = -1; if (n < 0) { const char *e = getenv("NVMTL_LAZY_SHARE"); n = e && *e ? atoi(e) : 5; } return n; }
++static int nvmtl_lazy_slot(uint64_t size) {
++    int k = (int)((size * 0x9E3779B97F4A7C15ull) >> 58);
++    if (g_lazy_size[k].size != size) { g_lazy_size[k].size = size; g_lazy_size[k].drawn = g_lazy_size[k].shown = 0; }
++    return k;
+ }
++static uint64_t nvmtl_lazy_size_of(NVMTLTexture *r) { return (uint64_t)r->_i.w << 32 | r->_i.h; }
++static BOOL nvmtl_lazy_wanted(NVMTLTexture *r) {   // at commit: r was drawn; is it left in VRAM?
++    if (!atomic_load(&g_lazy_on) || IOSurfaceGetPlaneCount(r->_surf) > 1) return NO;
++    NSNumber *key = @(IOSurfaceGetID(r->_surf)); BOOL rare = NO;
++    os_unfair_lock_lock(&g_lazy_lock);
++    if (!r->_lazyReg) r->_lazyPinned = [g_lazy_pins containsObject:key];
++    if (!r->_lazyReg || [g_lazy_tex objectForKey:key] != r) { [g_lazy_tex setObject:r forKey:key]; r->_lazyReg = YES; }
++    const int k = nvmtl_lazy_slot(nvmtl_lazy_size_of(r));
++    g_lazy_size[k].drawn = g_lazy_size[k].drawn * 0.99f + 1; g_lazy_size[k].shown *= 0.99f; r->_lazyNew = YES;
++    rare = g_lazy_size[k].drawn > 24 && g_lazy_size[k].shown * 100 < g_lazy_size[k].drawn * nvmtl_lazy_share();
++    os_unfair_lock_unlock(&g_lazy_lock);
++    return rare && !r->_lazyPinned && !IOSurfaceIsInUse(r->_surf);   // in use: on the screen already
++}
++static void nvmtl_lazy_publish(NVMTLTexture *r);
+ // A private image of a surface, copied out with the command buffer that drew it. Returns the copy's serial, 0 when the
+ // surface is copied out after the fence as before. NVMTL_PREREAD=0 turns it off.
+ - (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c presented:(BOOL)presented {
+@@ -1980,14 +2015,18 @@
+     // Browsers show surfaces without a drawable (Chrome: the window in strips of 2624x352). From 1 MB they leave on the copy
+     // engine too, while graphics draws the next one; smaller ones are not worth a copy channel. NVMTL_COPY_SURFACES=0: drawables only.
+     static int surfaces = -1; if (surfaces < 0) { const char *e = getenv("NVMTL_COPY_SURFACES"); surfaces = !(e && e[0] == '0'); }
+-    const BOOL queue = presented || (surfaces && (size_t)r->_i.h * row >= (1u << 20));
+-    r->_prereadQueue = queue && nvmtl_surfout_import() && !nvmtl_vk_copyq_prepare(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages, !presented);
++    const BOOL queue = presented || (surfaces && (size_t)r->_i.h * row >= (1u << 20)), lazy = queue && !presented && nvmtl_lazy_wanted(r);
++    __atomic_store_n(&r->_lazyDirty, 0, __ATOMIC_RELEASE);
++    r->_prereadQueue = queue && nvmtl_surfout_import() && !nvmtl_vk_copyq_prepare(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages, !presented && !lazy);
+     r->_prereadDirect = r->_prereadQueue || (nvmtl_surfout_import() && !nvmtl_vk_cmd_image_preread_host(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages));
+     if (!r->_prereadDirect && nvmtl_vk_cmd_image_preread(c, &r->_i, row, &r->_preread)) return 0;
+     if (nvmtl_probe_on()) { static _Atomic uint64_t n[3]; const int m = r->_prereadQueue ? 0 : r->_prereadDirect ? 1 : 2; const uint64_t k = ++n[m];
+         if ((k & (k - 1)) == 0) nvlog_every("probe preread: %s #%llu (presented %d)", m == 0 ? "copy queue" : m == 1 ? "graphics queue into the surface" : "graphics queue into staging", (unsigned long long)k, presented); }
+     r->_prereadRow = row;
+-    return r->_prereadSerial = atomic_fetch_add(&serial, 1) + 1;
++    r->_prereadSerial = atomic_fetch_add(&serial, 1) + 1;
++    if (lazy && r->_prereadQueue) { __atomic_store_n(&r->_lazyDirty, r->_prereadSerial, __ATOMIC_RELEASE);
++        const unsigned long long k = atomic_fetch_add(&g_lazy_left, 1) + 1; if (!(k & (k - 1))) nvlog("on-demand surfaces: %llu copies left out, %llu made later", k, atomic_load(&g_lazy_late)); }
++    return r->_prereadSerial;
+ }
+ static __thread uint64_t t_preread;   // the serial of the copy the part being published made
+ - (BOOL)nvmtlSurfaceOutPreread:(uint64_t)serial {

@@ -1,0 +1,29 @@
+{
+  "spirv-tools": {
+    "name": "spirv-tools",
+    "version": "2026.4",
+    "build": "hf9f308f_0",
+    "source_sha256": "cbbd9229e06274a1c5a8f33b867e0d9571e4cac8e907e433693f5369f3d9622b",
+    "files": {
+      "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    }
+  },
+  "libzlib": {
+    "name": "libzlib",
+    "version": "1.3.2",
+    "build": "hbb4bfdb_3",
+    "source_sha256": "13c9e2d0a474e3f6eee34ca1733cd2c6cfc10353fc024a1e70b26cd98768b7b3",
+    "files": {
+      "LICENSE": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+    }
+  },
+  "libcxx": {
+    "name": "libcxx",
+    "version": "23.1.3",
+    "build": "h19cb2f5_0",
+    "source_sha256": "1b86920a7c8c282577e00602ad28904819efc0d622646c4ebd2abef824084b4b",
+    "files": {
+      "libcxx/LICENSE.TXT": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b"
+    }
+  }
+}

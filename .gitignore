@@ -1,0 +1,9 @@
+build/
+target/
+*.o
+*.aml
+*.rom
+.DS_Store
+.source-sha
+__pycache__/
+rust/Cargo.lock

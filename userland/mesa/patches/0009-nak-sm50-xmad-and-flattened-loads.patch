@@ -1,0 +1,589 @@
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/compiler/meson.build b/src/nouveau/compiler/meson.build
+--- a/src/nouveau/compiler/meson.build
++++ b/src/nouveau/compiler/meson.build
+@@ -18,6 +18,7 @@
+ libnak_c_files = files(
+   'nak.h',
+   'nak_nir.c',
++  'nak_nir_flatten_loads.c',
+   'nak_nir_lower_cf.c',
+   'nak_nir_lower_cmat.c',
+   'nak_nir_lower_fs_inputs.c',
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -180,7 +180,7 @@
+         has_rotate32: dev.sm >= 32,
+         has_shfr32: dev.sm >= 32,
+         has_iadd3: dev.sm >= 70,
+-        has_imad32: dev.sm >= 70,
++        has_imad32: dev.sm >= 50,
+         has_sdot_4x8: dev.sm >= 70,
+         has_udot_4x8: dev.sm >= 70,
+         has_sudot_4x8: dev.sm >= 70,
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
+--- a/src/nouveau/compiler/nak/ir.rs
++++ b/src/nouveau/compiler/nak/ir.rs
+@@ -4054,8 +4054,67 @@
+     }
+ }
+ 
++#[derive(Clone, Copy, Eq, PartialEq)]
++pub enum XMadCMode {
++    /// The whole third source
++    Full,
++    /// Its low or high half
++    Lo,
++    Hi,
++    /// The whole third source plus `src1 << 16`
++    Bcc,
++}
++
++/// SM50-62: 16x16-bit multiply plus 32-bit add at full ALU rate.  IMUL and IMAD
++/// run far slower on these GPUs.
+ #[repr(C)]
+ #[derive(SrcsAsSlice, DstsAsSlice)]
++pub struct OpXMad {
++    #[dst_type(GPR)]
++    pub dst: Dst,
++
++    #[src_type(ALU)]
++    pub srcs: [Src; 3],
++
++    /// Multiply the high halves of src0 and src1
++    pub high: [bool; 2],
++    pub cmode: XMadCMode,
++    /// Shift the product left by 16
++    pub psl: bool,
++    /// Replace the high half of the result with the low half of src1
++    pub mrg: bool,
++}
++
++impl DisplayOp for OpXMad {
++    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "xmad")?;
++        if self.psl {
++            write!(f, ".psl")?;
++        }
++        if self.mrg {
++            write!(f, ".mrg")?;
++        }
++        match self.cmode {
++            XMadCMode::Full => (),
++            XMadCMode::Lo => write!(f, ".clo")?,
++            XMadCMode::Hi => write!(f, ".chi")?,
++            XMadCMode::Bcc => write!(f, ".cbcc")?,
++        }
++        let h = |h| if h { ".h1" } else { "" };
++        write!(
++            f,
++            " {}{} {}{} {}",
++            self.srcs[0],
++            h(self.high[0]),
++            self.srcs[1],
++            h(self.high[1]),
++            self.srcs[2]
++        )
++    }
++}
++
++#[repr(C)]
++#[derive(SrcsAsSlice, DstsAsSlice)]
+ pub struct OpIMad64 {
+     #[dst_type(Vec)]
+     pub dst: Dst,
+@@ -8118,6 +8177,7 @@
+     IMad(Box<OpIMad>),
+     IMad64(Box<OpIMad64>),
+     IMul(Box<OpIMul>),
++    XMad(Box<OpXMad>),
+     IMnMx(Box<OpIMnMx>),
+     ISetP(Box<OpISetP>),
+     Lea(Box<OpLea>),
+@@ -8282,7 +8342,8 @@
+             // Integer ALU
+             Op::BRev(_) | Op::Flo(_) | Op::PopC(_) => false,
+             Op::IMad(_) | Op::IMul(_) => sm >= 70,
+-            Op::BMsk(_)
++            Op::XMad(_)
++            | Op::BMsk(_)
+             | Op::IAbs(_)
+             | Op::IAdd2(_)
+             | Op::IAdd2X(_)
+@@ -8464,6 +8525,7 @@
+             | Op::PopC(_)
+             | Op::IMad(_)
+             | Op::IMul(_)
++            | Op::XMad(_)
+             | Op::BMsk(_)
+             | Op::IAbs(_)
+             | Op::IAdd2(_)
+@@ -9033,6 +9095,7 @@
+             | Op::IMad(_)
+             | Op::IMad64(_)
+             | Op::IMul(_)
++            | Op::XMad(_)
+             | Op::IMnMx(_)
+             | Op::ISetP(_)
+             | Op::Lea(_)
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/compiler/nak/opt_instr_sched_common.rs b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+@@ -116,6 +116,7 @@
+         | Op::PopC(_)
+         | Op::IMad(_)
+         | Op::IMul(_)
++        | Op::XMad(_)
+         | Op::BMsk(_)
+         | Op::IAbs(_)
+         | Op::IAdd2(_)
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/compiler/nak/sm50.rs b/src/nouveau/compiler/nak/sm50.rs
+--- a/src/nouveau/compiler/nak/sm50.rs
++++ b/src/nouveau/compiler/nak/sm50.rs
+@@ -23,6 +23,8 @@
+     pub war: u32,
+     pub paw: u32,
+     pub flow_nop: u8,
++    /// Bit 0: XMAD for low 32-bit multiplies; bit 1: for the high half
++    pub xmad: u32,
+ }
+ 
+ pub fn sm50_lat() -> &'static Sm50Lat {
+@@ -37,6 +39,7 @@
+             war: 4,
+             paw: 13,
+             flow_nop: 2,
++            xmad: 3,
+         };
+         if let Ok(s) = std::env::var("NAK_SM50_LAT") {
+             for kv in s.split(',') {
+@@ -54,6 +57,7 @@
+                     "flow" => l.flow = v,
+                     "war" => l.war = v,
+                     "paw" => l.paw = v,
++                    "xmad" => l.xmad = v,
+                     "flow_nop" => l.flow_nop = v.min(15) as u8,
+                     unk => eprintln!("Unknown NAK_SM50_LAT key \"{unk}\""),
+                 }
+@@ -222,6 +226,7 @@
+     }
+ 
+     fn legalize_op(&self, b: &mut LegalizeBuilder, op: &mut Op) {
++        lower_int_mul(b, op);
+         op.legalize(b);
+     }
+ 
+@@ -1508,6 +1513,146 @@
+     }
+ }
+ 
++fn xmad(b: &mut LegalizeBuilder, dst: Dst, mut op: OpXMad) -> Op {
++    op.dst = dst;
++    op.legalize(b);
++    Op::XMad(Box::new(op))
++}
++
++fn xmad_op(x: &Src, y: &Src, z: &Src) -> OpXMad {
++    OpXMad {
++        dst: Dst::None,
++        srcs: [x.clone(), y.clone(), z.clone()],
++        high: [false; 2],
++        cmode: XMadCMode::Full,
++        psl: false,
++        mrg: false,
++    }
++}
++
++/// Replaces 32-bit integer multiplies by XMADs.
++fn lower_int_mul(b: &mut LegalizeBuilder, op: &mut Op) {
++    use RegFile::GPR;
++    let modes = sm50_lat().xmad;
++    let (dst, mut x, mut y, mut z, high) = match op {
++        Op::IMul(mul) if mul.high => {
++            if modes & 2 == 0 || mul.signed[0] || mul.signed[1] {
++                return;
++            }
++            (mul.dst.clone(), mul.srcs[0].clone(), mul.srcs[1].clone(), Src::ZERO, true)
++        }
++        Op::IMul(mul) if modes & 1 != 0 => {
++            (mul.dst.clone(), mul.srcs[0].clone(), mul.srcs[1].clone(), Src::ZERO, false)
++        }
++        Op::IMad(mad) if modes & 1 != 0 => {
++            (mad.dst.clone(), mad.srcs[0].clone(), mad.srcs[1].clone(), mad.srcs[2].clone(), false)
++        }
++        _ => return,
++    };
++    if !(x.is_unmodified() && y.is_unmodified() && z.is_unmodified()) {
++        return;
++    }
++
++    let tmp = |b: &mut LegalizeBuilder, op: OpXMad| -> Src {
++        let t = b.alloc_ssa(GPR);
++        let op = xmad(b, t.into(), op);
++        b.push_instr(Instr::new(op));
++        t.into()
++    };
++
++    swap_srcs_if_not_reg(&mut x, &mut y, GPR);
++    b.copy_alu_src_if_not_reg(&mut x, GPR, SrcType::ALU);
++    if high {
++        // Schoolbook: every partial sum below fits in 32 bits.
++        if !matches!(&y.src_ref, SrcRef::CBuf(_)) {
++            b.copy_alu_src_if_not_reg(&mut y, GPR, SrcType::ALU);
++        }
++        let lo = tmp(b, xmad_op(&x, &y, &Src::ZERO));
++        let m0 = tmp(b, OpXMad { high: [false, true], cmode: XMadCMode::Hi, ..xmad_op(&x, &y, &lo) });
++        let m1 = tmp(b, OpXMad { high: [true, false], cmode: XMadCMode::Lo, ..xmad_op(&x, &y, &m0) });
++        let hi = tmp(b, OpXMad { high: [true, true], cmode: XMadCMode::Hi, ..xmad_op(&x, &y, &m0) });
++        // hi + (m1 >> 16), as m1.h1 * 1 + hi
++        *op = xmad(b, dst, OpXMad { high: [true, false], ..xmad_op(&m1, &Src::new_imm_u32(1), &hi) });
++        return;
++    }
++
++    b.copy_alu_src_if_not_reg(&mut z, GPR, SrcType::ALU);
++    if let Some(imm) = y.as_u32(SrcType::ALU) {
++        let lo = Src::new_imm_u32(imm & 0xffff);
++        let hi = Src::new_imm_u32(imm >> 16);
++        let mut sum = z;
++        if imm & 0xffff != 0 {
++            sum = tmp(b, xmad_op(&x, &lo, &sum));
++            let top = OpXMad { high: [true, false], psl: true, ..xmad_op(&x, &lo, &sum) };
++            if imm >> 16 == 0 {
++                *op = xmad(b, dst, top);
++                return;
++            }
++            sum = tmp(b, top);
++        }
++        *op = xmad(b, dst, OpXMad { psl: true, ..xmad_op(&x, &hi, &sum) });
++        return;
++    }
++    let lo = tmp(b, xmad_op(&x, &y, &z));
++    let mid = tmp(b, OpXMad { high: [false, true], mrg: true, ..xmad_op(&x, &y, &Src::ZERO) });
++    *op = xmad(b, dst, OpXMad { high: [true; 2], psl: true, cmode: XMadCMode::Bcc, ..xmad_op(&x, &mid, &lo) });
++}
++
++impl SM50Op for OpXMad {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        let [src0, src1, src2] = &mut self.srcs;
++        b.copy_alu_src_if_not_reg(src0, GPR, SrcType::ALU);
++        let imm_ok = !self.high[1] && src1.as_u32(SrcType::ALU).is_some_and(|i| i <= 0xffff);
++        let cb_ok = self.cmode != XMadCMode::Bcc && matches!(&src1.src_ref, SrcRef::CBuf(_));
++        if !imm_ok && !cb_ok {
++            b.copy_alu_src_if_not_reg(src1, GPR, SrcType::ALU);
++        }
++        b.copy_alu_src_if_not_reg(src2, GPR, SrcType::ALU);
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        let cmode = match self.cmode {
++            XMadCMode::Full => 0_u8,
++            XMadCMode::Lo => 1_u8,
++            XMadCMode::Hi => 2_u8,
++            XMadCMode::Bcc => 4_u8,
++        };
++        match &self.srcs[1].src_ref {
++            SrcRef::Zero | SrcRef::Reg(_) => {
++                e.set_opcode(0x5b00);
++                e.set_reg_src(20..28, &self.srcs[1]);
++                e.set_bit(35, self.high[1]);
++                e.set_bit(36, self.psl);
++                e.set_bit(37, self.mrg);
++                e.set_field(50..53, cmode);
++            }
++            SrcRef::Imm32(imm) => {
++                assert!(*imm <= 0xffff && !self.high[1]);
++                e.set_opcode(0x3600);
++                e.set_field(20..36, *imm);
++                e.set_bit(36, self.psl);
++                e.set_bit(37, self.mrg);
++                e.set_field(50..53, cmode);
++            }
++            SrcRef::CBuf(cb) => {
++                assert!(self.cmode != XMadCMode::Bcc);
++                e.set_opcode(0x4e00);
++                e.set_src_cb(20..39, cb);
++                e.set_field(50..52, cmode);
++                e.set_bit(52, self.high[1]);
++                e.set_bit(55, self.psl);
++                e.set_bit(56, self.mrg);
++            }
++            src => panic!("Invalid xmad src1: {src}"),
++        }
++        e.set_dst(&self.dst);
++        e.set_reg_src(8..16, &self.srcs[0]);
++        e.set_reg_src(39..47, &self.srcs[2]);
++        e.set_bit(53, self.high[0]);
++    }
++}
++
+ impl SM50Op for OpIMnMx {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         use RegFile::GPR;
+@@ -3385,6 +3530,7 @@
+             Op::I2I($x) => $y,
+             Op::IMad($x) => $y,
+             Op::IMul($x) => $y,
++            Op::XMad($x) => $y,
+             Op::IMnMx($x) => $y,
+             Op::ISetP($x) => $y,
+             Op::Tex($x) => $y,
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2619,6 +2619,11 @@
+    OPT(nir, nak_nir_lower_scan_reduce, nak);
+ 
+    nak_optimize_nir(nir, nak);
++   if (nak->sm >= 50 && nak->sm < 70) {
++      /* Flattened inner ifs let outer ones through once they are cleaned up */
++      for (unsigned i = 0; i < 3 && OPT(nir, nak_nir_flatten_loads); i++)
++         nak_optimize_nir(nir, nak);
++   }
+ 
+    OPT(nir, nak_nir_lower_tex, nak);
+    OPT(nir, nir_lower_idiv, NULL);
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/compiler/nak_nir_flatten_loads.c b/src/nouveau/compiler/nak_nir_flatten_loads.c
+--- a/src/nouveau/compiler/nak_nir_flatten_loads.c
++++ b/src/nouveau/compiler/nak_nir_flatten_loads.c
+@@ -0,0 +1,168 @@
++/*
++ * SM50-62: turns small ifs that only compute and load into straight-line code.
++ *
++ * A bounds-checked buffer load is an if around a load.  On Maxwell and Pascal
++ * each one costs an SSY/BRA/SYNC round trip and, worse, the loads of a shader
++ * then wait for each other.  Here the load always runs: when the condition is
++ * false it reads a known mapped address instead, and the if's phis become
++ * selects.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "nak_private.h"
++#include "nir_builder.h"
++
++/* Byte offset in cbuf 0 of a GPU address that is always safe to read 16 bytes
++ * from; 0 = none.  Set by the driver.
++ */
++uint32_t nak_sm50_safe_addr_offset = 0;
++
++#define MAX_LOADS 4
++#define MAX_ALU 24
++
++struct counts {
++   unsigned loads;
++   unsigned alu;
++};
++
++static bool
++can_flatten_block(nir_block *block, struct counts *c)
++{
++   nir_foreach_instr(instr, block) {
++      switch (instr->type) {
++      case nir_instr_type_load_const:
++      case nir_instr_type_undef:
++         break;
++      case nir_instr_type_alu:
++         c->alu++;
++         break;
++      case nir_instr_type_intrinsic: {
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         switch (intr->intrinsic) {
++         case nir_intrinsic_ldc_nv:
++            c->alu++;
++            break;
++         case nir_intrinsic_load_global:
++         case nir_intrinsic_load_global_constant:
++            if (intr->def.num_components * intr->def.bit_size > 128 ||
++                (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
++               return false;
++            c->loads++;
++            break;
++         case nir_intrinsic_load_shared:
++            c->loads++;
++            break;
++         default:
++            return false;
++         }
++         break;
++      }
++      default:
++         return false;
++      }
++   }
++   return true;
++}
++
++static void
++move_block(nir_builder *b, nir_block *block, nir_def *cond, bool cond_value)
++{
++   nir_foreach_instr_safe(instr, block) {
++      if (instr->type == nir_instr_type_intrinsic) {
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         nir_def *safe = NULL;
++         if (intr->intrinsic == nir_intrinsic_load_shared) {
++            safe = nir_imm_int(b, 0);
++         } else if (intr->intrinsic != nir_intrinsic_ldc_nv) {
++            safe = nir_ldc_nv(b, 1, 64, nir_imm_int(b, 0), nir_imm_int(b, 0),
++                              .align_mul = 8, .align_offset = 0,
++                              .base = nak_sm50_safe_addr_offset);
++         }
++         if (safe != NULL) {
++            nir_def *addr = intr->src[0].ssa;
++            if (nir_intrinsic_has_base(intr)) {
++               addr = nir_iadd_imm(b, addr, nir_intrinsic_base(intr));
++               nir_intrinsic_set_base(intr, 0);
++            }
++            addr = cond_value ? nir_bcsel(b, cond, addr, safe)
++                              : nir_bcsel(b, cond, safe, addr);
++            nir_src_rewrite(&intr->src[0], addr);
++         }
++      }
++      nir_instr_move(b->cursor, instr);
++      b->cursor = nir_after_instr(instr);
++   }
++}
++
++static bool
++flatten_if(nir_builder *b, nir_if *nif)
++{
++   nir_block *then_block = nir_if_first_then_block(nif);
++   nir_block *else_block = nir_if_first_else_block(nif);
++   if (then_block != nir_if_last_then_block(nif) ||
++       else_block != nir_if_last_else_block(nif) ||
++       nir_block_ends_in_jump(then_block) || nir_block_ends_in_jump(else_block))
++      return false;
++
++   struct counts c = { 0 };
++   if (!can_flatten_block(then_block, &c) || !can_flatten_block(else_block, &c) ||
++       c.loads == 0 || c.loads > MAX_LOADS || c.alu > MAX_ALU)
++      return false;
++
++   nir_block *next = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
++   nir_def *cond = nif->condition.ssa;
++   b->cursor = nir_before_cf_node(&nif->cf_node);
++   move_block(b, then_block, cond, true);
++   move_block(b, else_block, cond, false);
++
++   nir_foreach_phi_safe(phi, next) {
++      nir_def *t = NULL, *e = NULL;
++      nir_foreach_phi_src(src, phi) {
++         if (src->pred == then_block)
++            t = src->src.ssa;
++         else
++            e = src->src.ssa;
++      }
++      nir_def *sel = nir_bcsel(b, cond, t, e);
++      nir_def_replace(&phi->def, sel);
++   }
++   nir_cf_node_remove(&nif->cf_node);
++   return true;
++}
++
++static bool
++flatten_list(nir_builder *b, struct exec_list *list)
++{
++   bool progress = false;
++   foreach_list_typed_safe(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_loop) {
++         progress |= flatten_list(b, &nir_cf_node_as_loop(node)->body);
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         const bool inner = flatten_list(b, &nif->then_list) |
++                            flatten_list(b, &nif->else_list);
++         progress |= inner;
++         if (flatten_if(b, nif))
++            /* Removing the if merged the blocks around it */
++            return true;
++      }
++   }
++   return progress;
++}
++
++bool
++nak_nir_flatten_loads(nir_shader *nir)
++{
++   bool progress = false;
++   if (nak_sm50_safe_addr_offset == 0 || nir->info.internal ||
++       nir->info.stage != MESA_SHADER_COMPUTE)
++      return false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_builder b = nir_builder_create(impl);
++      bool impl_progress = false;
++      while (flatten_list(&b, &impl->body))
++         impl_progress = true;
++      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
++   }
++   return progress;
++}
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/compiler/nak_private.h b/src/nouveau/compiler/nak_private.h
+--- a/src/nouveau/compiler/nak_private.h
++++ b/src/nouveau/compiler/nak_private.h
+@@ -200,6 +200,7 @@
+    _u; \
+ })
+ 
++bool nak_nir_flatten_loads(nir_shader *nir);
+ bool nak_nir_lower_scan_reduce(nir_shader *shader, const struct nak_compiler *nak);
+ bool nak_nir_lower_tex(nir_shader *nir, const struct nak_compiler *nak);
+ bool nak_nir_lower_gs_intrinsics(nir_shader *shader);
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -63,8 +63,13 @@
+ 
+    uint64_t printf_buffer_addr;
+ 
++   /* This table's own address: compute shaders on SM50-62 read it in place of
++    * a load that must not happen (nak_nir_flatten_loads)
++    */
++   uint64_t safe_addr;
++
+    /* enfore total structure alignment to 0x100 as needed pre pascal */
+-   uint8_t __padding[0xa0];
++   uint8_t __padding[0x98];
+ 
+    /*
+     * Arrays with dynamic (shader-provided) indices need to fit in a single
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+@@ -210,6 +210,8 @@
+       return result;
+ 
+    memcpy(root_desc_map, root, root_size);
++   if (root_size == sizeof(struct nvk_root_descriptor_table))
++      ((struct nvk_root_descriptor_table *)root_desc_map)->safe_addr = root_desc_addr;
+ 
+    uint64_t qmd_addr = 0;
+    if (shader != NULL) {
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -2,6 +2,7 @@
+  * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
+  * SPDX-License-Identifier: MIT
+  */
++#include "nvk_cmd_buffer.h"
+ #include "nvk_physical_device.h"
+ #include <stdlib.h>
+ 
+@@ -19,6 +20,7 @@
+ #include "nvkmd/nvkmd.h"
+ #include "nvkmd/nouveau/nvkmd_nouveau.h"
+ #include "git_sha1.h"
++#include "util/u_debug.h"
+ #include "util/detect_os.h"
+ #include "util/disk_cache.h"
+ #include "util/hex.h"
+@@ -1666,6 +1668,11 @@
+    pdev->debug_flags = instance->debug_flags;
+ 
+    pdev->nak = nak_compiler_create(&pdev->info);
++   if (pdev->info.sm >= 50 && pdev->info.sm < 70 &&
++       !debug_get_bool_option("NAK_NO_FLATTEN", false)) {
++      extern uint32_t nak_sm50_safe_addr_offset;
++      nak_sm50_safe_addr_offset = nvk_root_descriptor_offset(safe_addr);
++   }
+    if (pdev->nak == NULL) {
+       result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+       goto fail_init;

@@ -1,0 +1,11 @@
+// Fragments VRAM, then needs one buffer larger than any hole. Checks every word and the speed.
+#import <Metal/Metal.h>
+int main(){@autoreleasepool{ id<MTLDevice> d=nil; for(id<MTLDevice> x in MTLCopyAllDevices()) if([x.name containsString:@"MX250"]) d=x; NSError*e=nil;
+ id<MTLLibrary> l=[d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; kernel void w(device uint*a[[buffer(0)]],constant uint&s[[buffer(1)]],uint i[[thread_position_in_grid]]){a[i]=i*2654435761u+s;} kernel void c(device const uint*a[[buffer(0)]],constant uint&s[[buffer(1)]],device atomic_uint*n[[buffer(2)]],uint i[[thread_position_in_grid]]){if(a[i]!=i*2654435761u+s)atomic_fetch_add_explicit(n,1,memory_order_relaxed);}" options:nil error:&e];
+ id<MTLComputePipelineState> W=[d newComputePipelineStateWithFunction:[l newFunctionWithName:@"w"] error:&e],C=[d newComputePipelineStateWithFunction:[l newFunctionWithName:@"c"] error:&e]; id<MTLCommandQueue> q=[d newCommandQueue];
+ id<MTLBuffer> n=[d newBufferWithLength:4 options:0]; *(uint32_t*)n.contents=0;
+ double (^run)(id<MTLComputePipelineState>,id<MTLBuffer>,uint32_t)=^(id<MTLComputePipelineState> p,id<MTLBuffer> b,uint32_t s){ double t; @autoreleasepool{ id<MTLCommandBuffer> cb=[q commandBuffer]; id<MTLComputeCommandEncoder> c=[cb computeCommandEncoder]; [c setComputePipelineState:p]; [c setBuffer:b offset:0 atIndex:0]; [c setBytes:&s length:4 atIndex:1]; [c setBuffer:n offset:0 atIndex:2]; [c dispatchThreads:MTLSizeMake(b.length/4,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)]; [c endEncoding]; [cb commit]; [cb waitUntilCompleted]; t=b.length/(cb.GPUEndTime-cb.GPUStartTime)/1e9; } return t; };
+ NSMutableArray*a=[NSMutableArray new]; for(int i=0;i<17;i++)@autoreleasepool{ id<MTLBuffer> b=[d newBufferWithLength:100<<20 options:MTLResourceStorageModePrivate]; run(W,b,i); [a addObject:b]; }
+ @autoreleasepool{ for(int i=15;i>0;i-=2)[a removeObjectAtIndex:i]; }
+ id<MTLBuffer> big=[d newBufferWithLength:600<<20 options:MTLResourceStorageModePrivate]; double w=run(W,big,77),r=run(C,big,77); int k=0; for(id<MTLBuffer> b in a){ int s=k<8?k*2:16; run(C,b,s); k++; }
+ printf("RESULT %s write %.1f GB/s read %.1f GB/s wrong %u\n",*(uint32_t*)n.contents==0&&w>15?"PASS":"FAIL",w,r,*(uint32_t*)n.contents);}}

@@ -1,0 +1,275 @@
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+index 0c816ed..8e5f5a5 100644
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -1707,7 +1707,9 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage)
+ }
+ 
+ static char nvmtl_surface_cache_key;
++int nvmtl_probe_on(void); void nvmtl_pp_install(void);
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
++    { const char *me = getprogname(); if (!(me && !strcmp(me, "WindowServer"))) nvmtl_pp_install(); }
+     @synchronized(self) {
+         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
+         if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index ff3518b..4ef3c62 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -383,7 +383,7 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+             if (++r->_unshown > 8) r->_presented = NO;
+             else { if (!part->unshown) part->unshown = [NSMutableSet new]; [part->unshown addObject:t]; continue; }
+         }
+-        const uint64_t serial = [t nvmtlPreread:&_c presented:_present && r == (_present->_parent ?: _present)];
++        const uint64_t serial = [t nvmtlPreread:&_c presented:(_present && r == (_present->_parent ?: _present)) || r->_directShown];
+         if (!serial) continue;
+         if (!part->prereads) part->prereads = [NSMapTable strongToStrongObjectsMapTable];
+         [part->prereads setObject:@(serial) forKey:t];
+@@ -507,6 +507,44 @@ - (void)nvmtlCollectDeviceTiming:(nvk_cmdbuf *)commands {
+         _gpuTiming.host_after_ns = commands->timing.host_after_ns;
+     }
+ }
++// Present on a serial queue of its own, in order, not on the execution queue: -[CAMetalDrawable present] takes the
++// layer's lock, which -[CAMetalLayer nextDrawable] holds on the app's thread, and a hook inside nextDrawable (the
++// Metal HUD creating its font texture) waits for a command buffer queued behind this one. WAS: inline here, a
++// deadlock (No Man's Sky with MetalForceHudEnabled: white window, main thread in waitUntilCompleted, the execution
++// queue in present). NVMTL_PRESENT_INLINE=1: the old inline presents.
++static int nvmtl_present_inline(void) { static int inl = -1; if (inl < 0) { const char *e = getenv("NVMTL_PRESENT_INLINE"); inl = e && *e && *e != '0'; } return inl; }
++static dispatch_queue_t nvmtl_present_queue(void) {
++    static dispatch_queue_t q; static dispatch_once_t once;
++    dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
++    return q;
++}
++// An app's own present of a drawable (nvmtl_pp_take): it joins the presentations of the newest committed command buffer
++// that writes the drawable and has not handed them over yet, so it runs after that frame is drawn and copied out. With
++// none (the frame finished, or the app presents before committing) it goes on the present queue now, behind the
++// presentations already there; own (a present inside one of those presentations): NO, it runs where it is.
++static BOOL nvmtl_direct_present(NVMTLTexture *t, dispatch_block_t action, BOOL own) {
++    NVMTLTexture *r = t->_parent ?: t; NVMTLCommandBuffer *writer = nil;
++    if (!own) r->_directShown = YES;   // from now on its frames leave through the copy queue, as presented drawables' do
++    if (r->_surf) @synchronized ([NVMTLCommandBuffer class]) {
++        id key = nvmtl_surface_writer_key(r);
++        for (id queue in nvmtl_surface_writers.keyEnumerator) {
++            NVMTLPendingSurfaceWrite *write = [[nvmtl_surface_writers objectForKey:queue] objectForKey:key];
++            NVMTLCommandBuffer *cb = write ? write->buffer : nil;
++            if (cb && !cb->_presentsTaken) writer = cb;
++        }
++        if (writer) {
++            if (!writer->_presentations) writer->_presentations = [NSMutableArray new];
++            [writer->_presentations addObject:[^{ nvmtl_present_probe(r); action(); } copy]];
++        }
++    }
++    static _Atomic uint64_t n[3]; const int m = writer ? 1 : own ? 2 : 0; const uint64_t k = ++n[m];
++    if (k == 1 || (k & (k - 1)) == 0) nvlog("direct presents: %llu %s", (unsigned long long)k,
++        m == 1 ? "waited for the command buffer drawing them" : m == 2 ? "made inside a presentation, nothing in flight (presented there)" : "found no command buffer in flight (presented now)");
++    if (writer) return YES;
++    if (own) { nvmtl_present_probe(r); return NO; }
++    dispatch_async(nvmtl_present_queue(), ^{ t_nvmtl_presenting = 1; nvmtl_present_probe(r); action(); t_nvmtl_presenting = 0; });
++    return YES;
++}
+ - (void)nvmtlFinishExecution:(NSError *)error {
+     // The ahead pass can run on another thread (nvmtl_ahead_kick). Close the parts to it first, so it cannot submit a
+     // part this loop has already passed: that part's fence and its in-flight slot would never come back.
+@@ -523,22 +561,20 @@ - (void)nvmtlFinishExecution:(NSError *)error {
+             [nvmtl_quarantined_parts addObject:p];
+         }
+     }
+-    if (!error && _presentations.count) {
+-        // Present on a serial queue of its own, in order, not on the execution queue: -[CAMetalDrawable present] takes the
+-        // layer's lock, which -[CAMetalLayer nextDrawable] holds on the app's thread, and a hook inside nextDrawable (the
+-        // Metal HUD creating its font texture) waits for a command buffer queued behind this one. WAS: inline here, a
+-        // deadlock (No Man's Sky with MetalForceHudEnabled: white window, main thread in waitUntilCompleted, the execution
+-        // queue in present). NVMTL_PRESENT_INLINE=1: the old inline presents.
+-        if (_present) nvmtl_present_dump(_present->_parent ?: _present);   // the finished drawable, before it is handed over
+-        static dispatch_queue_t presentQ; static int inl = -1; static dispatch_once_t once;
+-        dispatch_once(&once, ^{
+-            const char *e = getenv("NVMTL_PRESENT_INLINE"); inl = e && *e && *e != '0';
+-            presentQ = dispatch_queue_create("nvmtl.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+-        });
+-        if (inl) { for (dispatch_block_t action in _presentations) action(); }
+-        else { NSArray *actions = [_presentations copy]; dispatch_async(presentQ, ^{ for (dispatch_block_t action in actions) action(); }); }
++    if (!error && _presentations.count && _present) {   // the finished drawable, before it is handed over
++        nvmtl_present_dump(_present->_parent ?: _present); nvmtl_present_probe(_present->_parent ?: _present);
++    }
++    // Taken under the class lock: an app's own [drawable present] (nvmtl_direct_present) adds to them until this point.
++    NSArray *actions = nil;
++    @synchronized ([NVMTLCommandBuffer class]) {
++        if (!error && _presentations.count) actions = [_presentations copy];
++        _presentsTaken = YES; [_presentations removeAllObjects];
++    }
++    if (actions.count) {
++        if (nvmtl_present_inline()) { t_nvmtl_presenting = 1; for (dispatch_block_t action in actions) action(); t_nvmtl_presenting = 0; }
++        else dispatch_async(nvmtl_present_queue(), ^{ t_nvmtl_presenting = 1; for (dispatch_block_t action in actions) action(); t_nvmtl_presenting = 0; });
+     }
+-    [_presentations removeAllObjects]; _present = nil;
++    _present = nil;
+     double deviceStart = 0, deviceEnd = 0;
+     if (!error && _gpuTimingSeen && !_gpuTimingInvalid)
+         (void)nvmtl_vk_interval_seconds(&_gpuTiming, &deviceStart, &deviceEnd);
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index e46ae62..de86895 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -58,7 +58,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
+   uint32_t _baseSlice, _baseLevel;
+   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
+   nvk_buffer _vramBuf; BOOL _vramOn;
+-  nvk_buffer _preread; size_t _prereadRow; uint64_t _prereadSerial; BOOL _prereadDirect, _prereadAgain, _presented, _prereadQueue; unsigned _unshown;   // the last readback recorded with a command buffer (nvmtlPreread:)
++  nvk_buffer _preread; size_t _prereadRow; uint64_t _prereadSerial; BOOL _prereadDirect, _prereadAgain, _presented, _prereadQueue, _directShown; unsigned _unshown; uint64_t _probeSeq;   // the last readback recorded with a command buffer (nvmtlPreread:)
+   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
+   BOOL _stex;
+   uint64_t _resid;
+@@ -135,7 +135,7 @@ extern id gNVMTLMainDevice;
+ @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
+   NSError *_cbError;
+   NSMutableDictionary *_userDictionary;
+-  @public nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
++  @public nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _partsRetiring, _presentsTaken; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
+   NVMTLTexture *_present;
+   NSMutableArray *_presentations;
+   NSMutableArray *_handlers;
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 7bc429b..f9ccee4 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -14,6 +14,7 @@
+ 
+ #import "NVMTLObjects.h"
+ #import <objc/runtime.h>
++#include <execinfo.h>
+ #import <objc/message.h>
+ static int nvmtl_trace_on(void);
+ // NVMTL_CB_TIME=1 (dev builds): one line per command buffer with its host and GPU timeline, so an app's idle GPU time can
+@@ -1482,6 +1483,114 @@ static void nvmtl_present_dump(NVMTLTexture *t) {
+     free(px);
+     pthread_mutex_unlock(&mu);
+ }
++
++// Present probe (NVMTL_PRESENT_PROBE=1, test builds of the environment only): every presented drawable's surface is
++// sampled on a 48x30 grid when it is handed over, and again 4, 16 and 40 ms later. The log then shows black frames,
++// frames that differ from both neighbours, frames presented out of their commit order, and surfaces that change while
++// the compositor may be showing them.
++#define PRB_W 48
++#define PRB_H 30
++int nvmtl_probe_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_PRESENT_PROBE"); on = e && e[0] == '1'; } return on; }
++void nvmtl_pp_install(void);
++static int nvmtl_probe_grab(IOSurfaceRef s, uint32_t plane, uint8_t *g, double *mean) {
++    const int pl = IOSurfaceGetPlaneCount(s) > 0;
++    const size_t w = pl ? IOSurfaceGetWidthOfPlane(s, plane) : IOSurfaceGetWidth(s), h = pl ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s);
++    const size_t row = pl ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s), bpe = pl ? IOSurfaceGetBytesPerElementOfPlane(s, plane) : IOSurfaceGetBytesPerElement(s);
++    const uint8_t *b = pl ? IOSurfaceGetBaseAddressOfPlane(s, plane) : IOSurfaceGetBaseAddress(s);
++    if (!b || w < PRB_W || h < PRB_H || bpe != 4) { static int said; if (!said++) nvlog("probe: surface %u not sampled (%zux%zu bpe %zu base %p planes %zu)", IOSurfaceGetID(s), w, h, bpe, b, IOSurfaceGetPlaneCount(s)); return -1; }
++    double sum = 0;
++    for (int y = 0; y < PRB_H; y++) for (int x = 0; x < PRB_W; x++) {
++        const uint8_t *p = b + (size_t)((y * 2 + 1) * h / (PRB_H * 2)) * row + (size_t)((x * 2 + 1) * w / (PRB_W * 2)) * 4;
++        const uint8_t l = (uint8_t)((p[0] + 2 * p[1] + p[2]) / 4); g[y * PRB_W + x] = l; sum += l;
++    }
++    *mean = sum / (PRB_W * PRB_H); return 0;
++}
++static void nvmtl_probe_cmp(const uint8_t *a, const uint8_t *b, double *d, int *n) {
++    double s = 0; int c = 0;
++    for (int k = 0; k < PRB_W * PRB_H; k++) { const int v = abs((int)a[k] - (int)b[k]); s += v; if (v > 24) c++; }
++    *d = s / (PRB_W * PRB_H); *n = c;
++}
++
++// Drawables an app presents itself ([drawable present] after commit, as Unity 6 does) instead of through
++// -presentDrawable:. Apple's present waits for the GPU work on the drawable; here it handed the surface to the
++// compositor at once, while the frame was still being drawn and copied out: torn bands, older frames and black frames in
++// manosaba. Such a present now waits for the command buffer that writes the drawable (nvmtl_direct_present), as
++// -presentDrawable: does. Presents made by the plugin's own presentation blocks run with t_nvmtl_presenting set.
++// NVMTL_DIRECT_PRESENT=0: the old immediate presents (still seen by NVMTL_PRESENT_PROBE).
++static __thread int t_nvmtl_presenting;
++static IMP nvmtl_pp_orig[3];
++static BOOL nvmtl_direct_present(NVMTLTexture *t, dispatch_block_t action, BOOL own);
++static void nvmtl_present_probe(NVMTLTexture *t);
++static BOOL nvmtl_pp_take(id d, int which, dispatch_block_t action) {
++    const int own = t_nvmtl_presenting != 0;
++    if (nvmtl_probe_on()) {
++        static _Atomic uint64_t n[2]; const uint64_t k = ++n[own];
++        if (k <= 3 || (k & (k - 1)) == 0) {
++            void *bt[7]; const int nb = backtrace(bt, 7); char **sy = backtrace_symbols(bt, nb);
++            nvlog_every("probe present: %s call #%llu kind %d from %s | %s | %s | %s", own ? "plugin" : "app", (unsigned long long)k, which,
++                  nb > 3 ? sy[3] + 4 : "", nb > 4 ? sy[4] + 4 : "", nb > 5 ? sy[5] + 4 : "", nb > 6 ? sy[6] + 4 : "");
++            free(sy);
++        }
++    }
++    id tex = [d respondsToSelector:@selector(texture)] ? [(id<CAMetalDrawable>)d texture] : nil;
++    if (![tex isKindOfClass:[NVMTLTexture class]]) return NO;
++    static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_DIRECT_PRESENT"); on = !(e && e[0] == '0'); }
++    if (!on) { if (!own) nvmtl_present_probe(((NVMTLTexture *)tex)->_parent ?: (NVMTLTexture *)tex); return NO; }   // the old immediate present
++    // A present made inside one of the plugin's own (the Metal HUD's, which draws its overlay in a command buffer of its
++    // own and then presents) waits for that command buffer too; with none in flight it goes on at once.
++    return nvmtl_direct_present((NVMTLTexture *)tex, action, own);
++}
++static void nvmtl_pp_present(id s, SEL c) {
++    if (!nvmtl_pp_take(s, 0, ^{ ((void (*)(id, SEL))nvmtl_pp_orig[0])(s, c); })) ((void (*)(id, SEL))nvmtl_pp_orig[0])(s, c);
++}
++static void nvmtl_pp_at(id s, SEL c, CFTimeInterval t) {
++    if (!nvmtl_pp_take(s, 1, ^{ ((void (*)(id, SEL, CFTimeInterval))nvmtl_pp_orig[1])(s, c, t); })) ((void (*)(id, SEL, CFTimeInterval))nvmtl_pp_orig[1])(s, c, t);
++}
++static void nvmtl_pp_after(id s, SEL c, CFTimeInterval t) {
++    if (!nvmtl_pp_take(s, 2, ^{ ((void (*)(id, SEL, CFTimeInterval))nvmtl_pp_orig[2])(s, c, t); })) ((void (*)(id, SEL, CFTimeInterval))nvmtl_pp_orig[2])(s, c, t);
++}
++void nvmtl_pp_install(void) {
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        Class k = NSClassFromString(@"CAMetalDrawable"); if (!k) { nvlog("direct presents: no CAMetalDrawable class - immediate"); return; }
++        SEL sel[3] = { @selector(present), @selector(presentAtTime:), @selector(presentAfterMinimumDuration:) }; IMP imp[3] = { (IMP)nvmtl_pp_present, (IMP)nvmtl_pp_at, (IMP)nvmtl_pp_after };
++        for (int i = 0; i < 3; i++) { Method m = class_getInstanceMethod(k, sel[i]); if (m) nvmtl_pp_orig[i] = method_setImplementation(m, imp[i]); }
++        nvlog("direct presents: wait for the command buffer that writes the drawable");
++    });
++}
++static _Atomic uint64_t nvmtl_probe_rec;   // drawables recorded for presentation, in commit order
++static void nvmtl_present_probe(NVMTLTexture *t);
++static void nvmtl_present_probe(NVMTLTexture *t) {
++    if (!nvmtl_probe_on()) return;
++    { static int said; if (!said++) nvlog("probe: first presented drawable %p surface %p", t, t ? (void *)t->_surf : NULL); }
++    if (!t || !t->_surf) return;
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static uint8_t last[PRB_W * PRB_H]; static int have; static uint64_t lastSeq, lastNs; static unsigned frame;
++    static dispatch_queue_t q; static dispatch_once_t once;
++    dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.probe", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
++    uint8_t *g = malloc(PRB_W * PRB_H); double mean; if (!g) return;
++    IOSurfaceRef s = t->_surf; const uint32_t plane = (uint32_t)t->_plane;
++    if (nvmtl_probe_grab(s, plane, g, &mean)) { free(g); return; }
++    pthread_mutex_lock(&mu);
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    double d = 0; int n = 0; if (have) nvmtl_probe_cmp(last, g, &d, &n);
++    const unsigned f = frame++; const uint64_t seq = t->_probeSeq;
++    nvlog_every("probe f=%u s=%u seq=%llu%s dt=%.1f seed=%u mean=%.1f dprev=%.2f nprev=%d", f, (unsigned)IOSurfaceGetID(s), (unsigned long long)seq,
++          seq && seq < lastSeq ? " OUT-OF-ORDER" : "", lastNs ? (now - lastNs) / 1e6 : 0.0, IOSurfaceGetSeed(s), mean, d, n);
++    if (seq > lastSeq) lastSeq = seq;
++    lastNs = now; memcpy(last, g, sizeof last); have = 1;
++    pthread_mutex_unlock(&mu);
++    CFRetain(s);
++    const int delays[3] = { 4, 16, 40 };
++    for (int k = 0; k < 3; k++) {
++        const int ms = delays[k], lastOne = k == 2;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000), q, ^{
++            uint8_t h[PRB_W * PRB_H]; double m2, dd; int nn;
++            if (!nvmtl_probe_grab(s, plane, h, &m2)) { nvmtl_probe_cmp(g, h, &dd, &nn);
++                if (nn || dd > 0.5) nvlog_every("probe+ f=%u +%dms seed=%u mean=%.1f dsame=%.2f nsame=%d", f, ms, IOSurfaceGetSeed(s), m2, dd, nn); }
++            if (lastOne) { free(g); CFRelease(s); }
++        });
++    }
++}
+ #pragma mark - texture
+ static _Atomic unsigned long long nvmtl_tex_objs_made, nvmtl_tex_objs_gone;
+ unsigned long long nvmtl_tex_objs_live(void) {
+@@ -1751,6 +1860,8 @@ - (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c presented:(BOOL)presented {
+     r->_prereadQueue = presented && nvmtl_surfout_import() && !nvmtl_vk_copyq_prepare(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages);
+     r->_prereadDirect = r->_prereadQueue || (nvmtl_surfout_import() && !nvmtl_vk_cmd_image_preread_host(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages));
+     if (!r->_prereadDirect && nvmtl_vk_cmd_image_preread(c, &r->_i, row, &r->_preread)) return 0;
++    if (nvmtl_probe_on()) { static _Atomic uint64_t n[3]; const int m = r->_prereadQueue ? 0 : r->_prereadDirect ? 1 : 2; const uint64_t k = ++n[m];
++        if ((k & (k - 1)) == 0) nvlog_every("probe preread: %s #%llu (presented %d)", m == 0 ? "copy queue" : m == 1 ? "graphics queue into the surface" : "graphics queue into staging", (unsigned long long)k, presented); }
+     r->_prereadRow = row;
+     return r->_prereadSerial = atomic_fetch_add(&serial, 1) + 1;
+ }
+@@ -7974,7 +8085,7 @@ - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_blo
+     }
+     if ([drawable respondsToSelector:@selector(texture)]) {
+         _present = (NVMTLTexture *)[(id<CAMetalDrawable>)drawable texture];
+-        NVMTLTexture *r = _present->_parent ?: _present; r->_presented = YES; r->_unshown = 0;
++        NVMTLTexture *r = _present->_parent ?: _present; r->_presented = YES; r->_unshown = 0; r->_probeSeq = ++nvmtl_probe_rec;
+         nvmtl_surf_dirty(self, _present);
+     }
+     if (!_presentations) _presentations = [NSMutableArray new];

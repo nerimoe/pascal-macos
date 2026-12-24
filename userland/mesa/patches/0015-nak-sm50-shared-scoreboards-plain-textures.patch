@@ -1,0 +1,203 @@
+--- a/src/nouveau/compiler/nak/calc_instr_deps.rs	2026-12-08 23:42:30
++++ b/src/nouveau/compiler/nak/calc_instr_deps.rs	2026-12-09 00:19:52
+@@ -257,52 +257,76 @@
+     }
+ }
+ 
++struct Bar {
++    /// Everything that signals this bar.  The hardware counts: a wait ends
++    /// when the last of them is done.
++    deps: Vec<usize>,
++    is_read: bool,
++}
++
+ struct BarAlloc {
+-    num_bars: u8,
+-    bar_dep: [usize; 6],
++    bars: [Bar; 6],
++    /// How many instructions may share a bar
++    max_share: usize,
+ }
+ 
+ impl BarAlloc {
+-    pub fn new() -> BarAlloc {
++    pub fn new(max_share: usize) -> BarAlloc {
+         BarAlloc {
+-            num_bars: 6,
+-            bar_dep: [usize::MAX; 6],
++            bars: std::array::from_fn(|_| Bar {
++                deps: Vec::new(),
++                is_read: false,
++            }),
++            max_share,
+         }
+     }
+ 
+-    pub fn bar_is_free(&self, bar: u8) -> bool {
+-        debug_assert!(bar < self.num_bars);
+-        self.bar_dep[usize::from(bar)] == usize::MAX
+-    }
+-
+-    pub fn set_bar_dep(&mut self, bar: u8, dep: usize) {
+-        debug_assert!(self.bar_is_free(bar));
+-        self.bar_dep[usize::from(bar)] = dep;
+-    }
+-
+     pub fn free_bar(&mut self, bar: u8) {
+-        debug_assert!(!self.bar_is_free(bar));
+-        self.bar_dep[usize::from(bar)] = usize::MAX;
++        let bar = &mut self.bars[usize::from(bar)];
++        debug_assert!(!bar.deps.is_empty());
++        bar.deps.clear();
+     }
+ 
+-    pub fn try_find_free_bar(&self) -> Option<u8> {
+-        (0..self.num_bars).find(|&bar| self.bar_is_free(bar))
+-    }
+-
+-    pub fn free_some_bar(&mut self) -> u8 {
+-        // Get the oldest by looking for the one with the smallest dep
+-        let mut bar = 0;
+-        for b in 1..self.num_bars {
+-            if self.bar_dep[usize::from(b)] < self.bar_dep[usize::from(bar)] {
+-                bar = b;
++    /// Gives dep a bar.  The second value is true if the instruction has to
++    /// wait for the bar first.
++    ///
++    /// Without a free bar, waiting for the oldest one would leave about three
++    /// texture reads in flight.  Sharing a bar costs less: whoever reads the
++    /// first result then waits for the others too.  The bar that is waited on
++    /// last loses least, and source reads, which are over long before any
++    /// result arrives, only share with each other.
++    pub fn alloc(&mut self, g: &DepGraph, dep: usize, is_read: bool) -> (u8, bool) {
++        let free = self.bars.iter().position(|b| b.deps.is_empty());
++        let (idx, wait) = if let Some(idx) = free {
++            (idx, false)
++        } else {
++            let first_wait = |b: &Bar| b.deps.iter().map(|d| g.deps[*d].first_wait).min().unwrap();
++            let shared = (0..self.bars.len())
++                .filter(|&i| {
++                    let b = &self.bars[i];
++                    b.is_read == is_read && b.deps.len() < self.max_share
++                })
++                .max_by_key(|&i| first_wait(&self.bars[i]));
++            if let Some(idx) = shared {
++                (idx, false)
++            } else {
++                let oldest = (0..self.bars.len())
++                    .min_by_key(|&i| self.bars[i].deps[0])
++                    .unwrap();
++                self.bars[oldest].deps.clear();
++                (oldest, true)
+             }
+-        }
+-        self.free_bar(bar);
+-        bar
++        };
++        self.bars[idx].deps.push(dep);
++        self.bars[idx].is_read = is_read;
++        (idx.try_into().unwrap(), wait)
+     }
+ 
+     pub fn get_bar_for_dep(&self, dep: usize) -> Option<u8> {
+-        (0..self.num_bars).find(|&bar| self.bar_dep[usize::from(bar)] == dep)
++        self.bars
++            .iter()
++            .position(|b| b.deps.contains(&dep))
++            .map(|i| i.try_into().unwrap())
+     }
+ }
+ 
+@@ -700,7 +724,12 @@
+         }
+     }
+ 
+-    let mut bars = BarAlloc::new();
++    let max_share = if (50..70).contains(&sm.sm()) {
++        std::env::var("NAK_BAR_SHARE").ok().and_then(|s| s.parse().ok()).unwrap_or(16)
++    } else {
++        1
++    };
++    let mut bars = BarAlloc::new(max_share);
+ 
+     for (bi, b) in f.blocks.iter_mut().enumerate() {
+         for (ip, instr) in b.instrs.iter_mut().enumerate() {
+@@ -723,21 +752,17 @@
+ 
+             let (rd_dep, wr_dep) = deps.get_instr_deps(bi, ip);
+             if deps.dep_is_waited_after(rd_dep, bi, ip) {
+-                let rd_bar = bars.try_find_free_bar().unwrap_or_else(|| {
+-                    let bar = bars.free_some_bar();
+-                    instr.deps.add_wt_bar(bar);
+-                    bar
+-                });
+-                bars.set_bar_dep(rd_bar, rd_dep);
++                let (rd_bar, wait) = bars.alloc(&deps, rd_dep, true);
++                if wait {
++                    instr.deps.add_wt_bar(rd_bar);
++                }
+                 instr.deps.set_rd_bar(rd_bar);
+             }
+             if deps.dep_is_waited_after(wr_dep, bi, ip) {
+-                let wr_bar = bars.try_find_free_bar().unwrap_or_else(|| {
+-                    let bar = bars.free_some_bar();
+-                    instr.deps.add_wt_bar(bar);
+-                    bar
+-                });
+-                bars.set_bar_dep(wr_bar, wr_dep);
++                let (wr_bar, wait) = bars.alloc(&deps, wr_dep, false);
++                if wait {
++                    instr.deps.add_wt_bar(wr_bar);
++                }
+                 instr.deps.set_wr_bar(wr_bar);
+             }
+         }
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c	2026-12-08 23:42:30
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c	2026-12-09 00:15:11
+@@ -54,6 +54,7 @@
+ 
+ struct lower_descriptors_ctx {
+    const struct nv_device_info *dev_info;
++   bool no_srgb;
+    const struct nvk_descriptor_set_layout *set_layouts[NVK_MAX_SETS];
+ 
+    bool use_bindless_cbuf;
+@@ -1325,7 +1326,7 @@
+                              tex->op == nir_texop_txd;
+    const bool srgb_fetch_op = tex->op == nir_texop_txf ||
+                              tex->op == nir_texop_txf_ms;
+-   const bool srgb_candidate = ctx->dev_info->chipset == 0x138 &&
++   const bool srgb_candidate = ctx->dev_info->chipset == 0x138 && !ctx->no_srgb &&
+       tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
+       !tex->is_shadow && !tex->is_sparse && tex->def.bit_size == 32 &&
+       tex->def.num_components == 4 &&
+@@ -1658,6 +1659,10 @@
+       .ssbo_addr_format = nvk_ssbo_addr_format(pdev, rs),
+       .ubo_addr_format = nvk_ubo_addr_format(pdev, rs),
+    };
++
++   const nir_function_impl *main = nir_shader_get_entrypoint(nir);
++   ctx.no_srgb = main && main->function->name &&
++                 !strcmp(main->function->name, "main.plain");
+ 
+    nvk_unbound.hit = false;
+    assert(set_layout_count <= NVK_MAX_SETS);
+--- a/src/vulkan/runtime/vk_nir.c	2026-12-09 00:15:11
++++ b/src/vulkan/runtime/vk_nir.c	2026-12-09 00:15:11
+@@ -181,6 +181,16 @@
+    /* Pick off the single entrypoint that we want */
+    nir_remove_non_cmat_call_entrypoints(nir);
+ 
++   /* NVMTL sets specialization constant 0x4e53 when no texture the kernel can
++    * reach is sRGB.  NVK then leaves out its sRGB correction.
++    */
++   for (uint32_t i = 0; spec_info && i < spec_info->mapEntryCount; i++) {
++      if (spec_info->pMapEntries[i].constantID == 0x4e53) {
++         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++         impl->function->name = ralloc_strdup(nir, "main.plain");
++      }
++   }
++
+    /* Now that we've deleted all but the main function, we can go ahead and
+     * lower the rest of the constant initializers.  We do this here so that
+     * nir_remove_dead_variables and split_per_member_structs below see the

@@ -1,0 +1,124 @@
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 40e857d..02f0684 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -11064,7 +11064,12 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+     if (!bpp) bpp = 4;
+     if (row_pitch < (size_t)w * bpp || row_pitch > UINT32_MAX || row_pitch % bpp) {
+         nvlog("buffer texture: bytesPerRow %zu cannot hold %u texels of %u B", row_pitch, w, bpp); return -1; }
+-    if (g_linmod && row_pitch % 32) {
++    /* An NVK that does not list VK_EXT_image_drm_format_modifier still lays an image out by an explicit linear plane.
++     * It is used only for a pitch LINEAR tiling would not pick, and the pitch is read back below. */
++    const int unlisted = !g_linmod && strstr(g_name, "(NVK ") && row_pitch != (((size_t)w * bpp + 127) & ~(size_t)127)
++        && row_pitch % (render ? 128 : 32) == 0;
++    const int linmod = g_linmod || unlisted;
++    if (linmod && row_pitch % 32) {
+         nvlog("buffer texture: bytesPerRow %zu is not a multiple of 32 B (the texture header's linear pitch unit)", row_pitch); return -1; }
+     if (offset > b->size || (size_t)row_pitch * (h - 1) + (size_t)w * bpp > b->size - offset) {
+         nvlog("buffer texture: %ux%u at offset %zu pitch %zu overruns the %zu-byte buffer", w, h, offset, row_pitch, b->size); return -1; }
+@@ -11083,8 +11088,8 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+     VkSubresourceLayout pl = { 0, 0, (VkDeviceSize)row_pitch, 0, 0 };
+     VkImageDrmFormatModifierExplicitCreateInfoEXT eci = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL,
+         0 , 1, &pl };
+-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, g_linmod ? (void *)&eci : NULL, 0, VK_IMAGE_TYPE_2D, (VkFormat)vkfmt,
+-        { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, g_linmod ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
++    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, linmod ? (void *)&eci : NULL, 0, VK_IMAGE_TYPE_2D, (VkFormat)vkfmt,
++        { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, linmod ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+             | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (render ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
+         VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_PREINITIALIZED };
+@@ -11124,7 +11129,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+         VkImageFormatListCreateInfo qfl = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, nlist, vlist };
+         VkPhysicalDeviceImageDrmFormatModifierInfoEXT qmi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, &qfl,
+             0 , VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
+-        VkPhysicalDeviceImageFormatInfo2 qi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, g_linmod ? (void *)&qmi : (void *)&qfl,
++        VkPhysicalDeviceImageFormatInfo2 qi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, linmod ? (void *)&qmi : (void *)&qfl,
+             ici.format, ici.imageType, ici.tiling, ici.usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT };
+         VkImageFormatProperties2 qo; memset(&qo, 0, sizeof qo); qo.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+         VkResult qr = gif ? gif(g_pdev, &qi, &qo) : VK_ERROR_EXTENSION_NOT_PRESENT;
+@@ -11137,11 +11142,11 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+     out->vkflags = (uint32_t)ici.flags; out->usage = (uint32_t)ici.usage; out->vfl = vmask;
+     if (!g_linmod) {
+         PFN_vkGetImageSubresourceLayout gsl = (PFN_vkGetImageSubresourceLayout)pvkGetInstanceProcAddr(g_inst, "vkGetImageSubresourceLayout");
+-        VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 }; VkSubresourceLayout got; memset(&got, 0, sizeof got);
++        VkImageSubresource sr = { linmod ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 }; VkSubresourceLayout got; memset(&got, 0, sizeof got);
+         if (gsl) gsl(g_dev, (VkImage)out->img, &sr, &got);
+         if (!gsl || got.rowPitch != row_pitch || got.offset) {
+-            nvlog("buffer texture: LINEAR tiling picked pitch %llu offset %llu, the app's bytesPerRow is %zu - refused",
+-                  (unsigned long long)got.rowPitch, (unsigned long long)got.offset, row_pitch);
++            nvlog("buffer texture: %s picked pitch %llu offset %llu, the app's bytesPerRow is %zu - refused",
++                  linmod ? "the explicit layout" : "LINEAR tiling", (unsigned long long)got.rowPitch, (unsigned long long)got.offset, row_pitch);
+             pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out, 0, sizeof *out); return -1; }
+     }
+     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, (VkImage)out->img, &mr);
+@@ -11165,7 +11170,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+     VKCK(nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view), "vkCreateImageView(buffer texture)");
+ 
+     nvlog("buffer texture: %ux%u VkFormat %u pitch %zu bound at %zu (%s, align %llu, size %llu, storage %d, render %d, view formats 0x%x)", w, h, vkfmt, row_pitch, at,
+-          g_linmod ? "DRM linear" : "LINEAR", (unsigned long long)mr.alignment, (unsigned long long)mr.size, storage, render, out->vfl);
++          linmod ? "DRM linear" : "LINEAR", (unsigned long long)mr.alignment, (unsigned long long)mr.size, storage, render, out->vfl);
+     return 0;
+ }
+ 
+diff --git a/translator/translator/src/native/cfg/structured_emit/straddle_region.rs b/translator/translator/src/native/cfg/structured_emit/straddle_region.rs
+index 45d2b47..e907dad 100644
+--- a/translator/translator/src/native/cfg/structured_emit/straddle_region.rs
++++ b/translator/translator/src/native/cfg/structured_emit/straddle_region.rs
+@@ -1656,7 +1656,7 @@ mod tests {
+             assert_eq!(uses, [current.as_str()], "{result} reads the carried counter");
+         }
+ 
+-        let mut busy_header = source;
++        let mut busy_header = source.clone();
+         busy_header[1] = bb(
+             "%outer",
+             &[
+diff --git a/translator/translator/src/native/tests/buffers.rs b/translator/translator/src/native/tests/buffers.rs
+index 61dfdc9..f290fec 100644
+--- a/translator/translator/src/native/tests/buffers.rs
++++ b/translator/translator/src/native/tests/buffers.rs
+@@ -20,7 +20,7 @@ use std::path::PathBuf;
+ // Walk value operations and shared helper returns without accepting a dead, unrelated load.
+ fn value_reaches_physical_load(m: &crate::spirv_module::Module, value: Word, width: u32) -> bool {
+     let defs = m.all_inst_iter().filter_map(|i| i.result_id.map(|id| (id, i))).collect::<HashMap<_, _>>();
+-    let mut pending = vec![value];let mut seen = HashSet::new();
++    let mut pending = vec![value];let mut seen = HashSet::default();
+     while let Some(id) = pending.pop() {
+         if !seen.insert(id) { continue; }
+         let Some(i) = defs.get(&id) else {continue;};
+@@ -566,7 +566,7 @@ exit:
+                     return false;
+                 };
+                 let mut pending = vec![*value];
+-                let mut seen = HashSet::new();
++                let mut seen = HashSet::default();
+                 while let Some(value) = pending.pop() {
+                     if !seen.insert(value) {
+                         continue;
+@@ -14917,7 +14917,7 @@ fn native_runtime_workgroup_pointer_table_phi_precedes_later_store() {
+     let raw = emit_vulkan_spirv(&ll).expect("emit before CFG cleanup");
+     let module = load_bytes(&raw).unwrap();
+     for function in &module.functions {
+-        let mut predecessors: HashMap<Word, HashSet<Word>> = HashMap::new();
++        let mut predecessors: HashMap<Word, HashSet<Word>> = HashMap::default();
+         for block in &function.blocks {
+             let label = block.label.as_ref().unwrap().result_id.unwrap();
+             let terminator = block.instructions.last().unwrap();
+diff --git a/translator/translator/src/native/tests/intrinsics.rs b/translator/translator/src/native/tests/intrinsics.rs
+index ed785ea..37c211a 100644
+--- a/translator/translator/src/native/tests/intrinsics.rs
++++ b/translator/translator/src/native/tests/intrinsics.rs
+@@ -2223,13 +2223,6 @@ declare float @air.fast_sin.f32(float)
+         .flat_map(|w| w.to_le_bytes())
+         .collect::<Vec<_>>();
+     let asm = disassemble(&out).expect("disassemble transformed");
+-    if !flush {
+-        assert!(asm.contains(" Cos ") && asm.contains(" Sin "), "{asm}");
+-        assert!(!asm.contains(" FAbs ") && !asm.contains("OpFUnordGreaterThan") && !asm.contains("OpSelect"), "{asm}");
+-        tools::spirv_val_bytes(&out, &tmp).expect("default fast trig spirv-val");
+-        let _ = std::fs::remove_dir_all(&tmp);
+-        return;
+-    }
+     assert!(asm.contains(" FAbs "), "{asm}");
+     assert!(asm.contains(" Cos "), "{asm}");
+     assert!(asm.contains(" Sin "), "{asm}");

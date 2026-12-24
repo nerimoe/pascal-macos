@@ -1,0 +1,194 @@
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a5/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+--- a/src/nouveau/compiler/nak/from_nir.rs	2026-12-08 00:49:54
++++ b/src/nouveau/compiler/nak/from_nir.rs	2026-12-08 00:02:22
+@@ -3367,10 +3367,20 @@
+                 };
+                 let addr = self.get_src(&srcs[0]);
+                 let uaddr = self.get_src(&srcs[1]);
+-                let pred = self.get_src(&srcs[2]);
++                let mut pred = self.get_src(&srcs[2]);
+                 let dst = b.alloc_ssa_vec(RegFile::GPR, size_B.div_ceil(4));
+ 
+-                b.push_op(OpLd {
++                // Before Volta the whole instruction is predicated and leaves
++                // the destination alone; nak_nir_flatten_loads selects after it.
++                let mut guard = Pred::from(true);
++                if self.sm.sm() < 70 && !pred.is_true() {
++                    guard = match pred.as_ssa() {
++                        Some(ssa) => ssa[0].into(),
++                        None => false.into(),
++                    };
++                    pred = true.into();
++                }
++                b.predicate(guard).push_op(OpLd {
+                     dst: dst.clone().into(),
+                     addr: addr,
+                     uniform_addr: uaddr,
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a5/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs b/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs
+--- a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs	2026-12-08 00:49:54
++++ b/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs	2026-12-08 00:16:20
+@@ -108,6 +108,15 @@
+             }
+         });
+ 
++        // The instruction's own predicate must not be overwritten before it
++        uses.for_each_instr_pred_mut(instr, |u| {
++            if let Some((w_ip, _)) = u.write {
++                if w_ip != ip {
++                    g.add_edge(ip, w_ip, EdgeLabel { latency: 1 });
++                }
++            }
++        });
++
+         // We're iterating in reverse, so writes are logically first
+         uses.for_each_instr_dst_mut(instr, |i, c| {
+             c.set_write((ip, i));
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a5/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c	2026-12-08 00:49:54
++++ b/src/nouveau/compiler/nak_nir.c	2026-12-08 00:02:37
+@@ -2171,6 +2171,7 @@
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_global:
+    case nir_intrinsic_load_global_constant:
++   case nir_intrinsic_load_global_nv:
+    case nir_intrinsic_load_shared:
+    case nir_intrinsic_load_ubo:
+    case nir_intrinsic_load_ssbo:
+@@ -2639,7 +2640,13 @@
+    nak_optimize_nir(nir, nak);
+    if (nak->sm >= 50 && nak->sm < 70) {
+       /* Flattened inner ifs let outer ones through once they are cleaned up */
+-      for (unsigned i = 0; i < 3 && OPT(nir, nak_nir_flatten_loads); i++)
++      bool flat = false;
++      for (unsigned i = 0; i < 3 && OPT(nir, nak_nir_flatten_loads); i++) {
++         nak_optimize_nir(nir, nak);
++         flat = true;
++      }
++      /* Loop bodies that were branches before */
++      if (flat && !raw_pressure && !getenv("NAK_NO_PUNROLL_FLAT") && OPT(nir, nak_cg_punroll, nak->sm))
+          nak_optimize_nir(nir, nak);
+    }
+ 
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a5/src/nouveau/compiler/nak_nir_flatten_loads.c b/src/nouveau/compiler/nak_nir_flatten_loads.c
+--- a/src/nouveau/compiler/nak_nir_flatten_loads.c	2026-12-08 00:49:54
++++ b/src/nouveau/compiler/nak_nir_flatten_loads.c	2026-12-08 00:02:22
+@@ -3,20 +3,15 @@
+  *
+  * A bounds-checked buffer load is an if around a load.  On Maxwell and Pascal
+  * each one costs an SSY/BRA/SYNC round trip and, worse, the loads of a shader
+- * then wait for each other.  Here the load always runs: when the condition is
+- * false it reads a known mapped address instead, and the if's phis become
+- * selects.
++ * then wait for each other.  Here the load becomes a predicated instruction
++ * (a shared one reads address 0 when the condition is false) and the if's phis
++ * become selects.
+  *
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nak_private.h"
+ #include "nir_builder.h"
+ 
+-/* Byte offset in cbuf 0 of a GPU address that is always safe to read 16 bytes
+- * from; 0 = none.  Set by the driver.
+- */
+-uint32_t nak_sm50_safe_addr_offset = 0;
+-
+ #define MAX_LOADS 4
+ #define MAX_ALU 24
+ 
+@@ -49,6 +44,7 @@
+                return false;
+             c->loads++;
+             break;
++         case nir_intrinsic_load_global_nv:
+          case nir_intrinsic_load_shared:
+             c->loads++;
+             break;
+@@ -67,16 +63,29 @@
+ static void
+ move_block(nir_builder *b, nir_block *block, nir_def *cond, bool cond_value)
+ {
++   nir_def *pred = NULL;
+    nir_foreach_instr_safe(instr, block) {
+       if (instr->type == nir_instr_type_intrinsic) {
+          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic == nir_intrinsic_load_global || intr->intrinsic == nir_intrinsic_load_global_constant ||
++             intr->intrinsic == nir_intrinsic_load_global_nv) {
++            if (pred == NULL)
++               pred = cond_value ? cond : nir_inot(b, cond);
++            if (intr->intrinsic == nir_intrinsic_load_global_nv) {
++               nir_src_rewrite(&intr->src[2], nir_iand(b, pred, intr->src[2].ssa));
++            } else {
++               nir_def *res = nir_load_global_nv(b, intr->def.num_components, intr->def.bit_size,
++                                                 intr->src[0].ssa, nir_imm_int64(b, 0), pred,
++                                                 .access = nir_intrinsic_access(intr),
++                                                 .align_mul = nir_intrinsic_align_mul(intr),
++                                                 .align_offset = nir_intrinsic_align_offset(intr));
++               nir_def_replace(&intr->def, res);
++               continue;
++            }
++         }
+          nir_def *safe = NULL;
+          if (intr->intrinsic == nir_intrinsic_load_shared) {
+             safe = nir_imm_int(b, 0);
+-         } else if (intr->intrinsic != nir_intrinsic_ldc_nv) {
+-            safe = nir_ldc_nv(b, 1, 64, nir_imm_int(b, 0), nir_imm_int(b, 0),
+-                              .align_mul = 8, .align_offset = 0,
+-                              .base = nak_sm50_safe_addr_offset);
+          }
+          if (safe != NULL) {
+             nir_def *addr = intr->src[0].ssa;
+@@ -154,7 +163,7 @@
+ nak_nir_flatten_loads(nir_shader *nir)
+ {
+    bool progress = false;
+-   if (nak_sm50_safe_addr_offset == 0 || nir->info.internal ||
++   if (nir->info.internal ||
+        nir->info.stage != MESA_SHADER_COMPUTE)
+       return false;
+    nir_foreach_function_impl(impl, nir) {
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a5/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h	2026-12-08 00:49:53
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h	2026-12-08 00:02:37
+@@ -63,13 +63,8 @@
+ 
+    uint64_t printf_buffer_addr;
+ 
+-   /* This table's own address: compute shaders on SM50-62 read it in place of
+-    * a load that must not happen (nak_nir_flatten_loads)
+-    */
+-   uint64_t safe_addr;
+-
+    /* enfore total structure alignment to 0x100 as needed pre pascal */
+-   uint8_t __padding[0x98];
++   uint8_t __padding[0xa0];
+ 
+    /*
+     * Arrays with dynamic (shader-provided) indices need to fit in a single
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a5/src/nouveau/vulkan/nvk_cmd_dispatch.c b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c	2026-12-08 00:49:53
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c	2026-12-08 00:02:37
+@@ -210,8 +210,6 @@
+       return result;
+ 
+    memcpy(root_desc_map, root, root_size);
+-   if (root_size == sizeof(struct nvk_root_descriptor_table))
+-      ((struct nvk_root_descriptor_table *)root_desc_map)->safe_addr = root_desc_addr;
+ 
+    uint64_t qmd_addr = 0;
+    if (shader != NULL) {
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a5/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+--- a/src/nouveau/vulkan/nvk_physical_device.c	2026-12-08 00:49:54
++++ b/src/nouveau/vulkan/nvk_physical_device.c	2026-12-08 00:03:26
+@@ -1668,11 +1668,6 @@
+    pdev->debug_flags = instance->debug_flags;
+ 
+    pdev->nak = nak_compiler_create(&pdev->info);
+-   if (pdev->info.sm >= 50 && pdev->info.sm < 70 &&
+-       !debug_get_bool_option("NAK_NO_FLATTEN", false)) {
+-      extern uint32_t nak_sm50_safe_addr_offset;
+-      nak_sm50_safe_addr_offset = nvk_root_descriptor_offset(safe_addr);
+-   }
+    if (pdev->nak == NULL) {
+       result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+       goto fail_init;

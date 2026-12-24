@@ -1,0 +1,341 @@
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+index 8e5f5a5..7383081 100644
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -1460,6 +1460,7 @@ void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, M
+                                        nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u), (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
+         t->_usage = d.usage;
+         nvlog("newTextureWithDescriptor: %lux%lu DEPTH32F type %lu layers %u mips %u -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.textureType, t->_i.layers, t->_i.mips, (__bridge void *)t);
++        { extern void nvmtl_res2_note_new(NVMTLTexture *); nvmtl_res2_note_new(t); }
+         return t;
+     }
+     if (nvmtl_y422_is_format((uint32_t)d.pixelFormat)) return nvmtl_make_y422_texture(d, t);
+@@ -1473,7 +1474,10 @@ void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, M
+             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
+         if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
+     } else
+-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
++    {   nvmtl_vk_rt_hint((d.usage & MTLTextureUsageRenderTarget) != 0);
++        const int bad = nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i);
++        nvmtl_vk_rt_hint(0);
++        if (bad) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; } }
+     nvmtl_alloc_ok();
+     t->_q = nvmtl_device_queue();
+     t->_stex = t->_i.storage == 1;
+@@ -1482,7 +1486,9 @@ void nvmtl_sparse_update(id<MTLTexture> tex, MTLSparseTextureMappingMode mode, M
+     if (wantStex && !t->_stex) { static unsigned long lost; lost++;
+         if (!(lost & (lost - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, lost); }
+     nvmtl_texture_desc_swizzle(t, d);
+-    nvlog("newTextureWithDescriptor: %lux%lu%s -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (__bridge void *)t); return t; }
++    nvlog("newTextureWithDescriptor: %lux%lu%s -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (__bridge void *)t);
++    { extern void nvmtl_res2_note_new(NVMTLTexture *); nvmtl_res2_note_new(t); }
++    return t; }
+ 
+ typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
+ #define NVMTL_VRAM_MAGIC 0x564d5634u
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index f9ccee4..be9fc8b 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -109,6 +109,7 @@ static void nvbt(const char *tag, int *count, int max) {
+ static void nvmtl_res2_note_use(NVMTLTexture *t);
+ static uint64_t nvmtl_res2_evict(uint64_t want);
+ extern uint64_t (*nvmtl_res2_evict_hook)(uint64_t want);
++extern void (*nvmtl_res2_reap_hook)(void);
+ #include "nvmtl_env_knobs.h"
+ #include "nvmtl_devtmp.h"
+ #include "nvmtl_repeat_bind.h"
+@@ -559,10 +560,20 @@ static int nvmtl_res2_on(void) {
+     }
+     return gRes2On;
+ }
++// A depth or stencil texture moves like a colour one (nvmtl_vk_image_migrate copies its aspects) when it is a plain 2D or
++// 2D array texture of a depth format, not sampled through its depth-only view and not in a bindless slot (the slot
++// rewrite after a move installs the main view, which for a depth texture is not the sampled one). NVMTL_RES2_DEPTH=0: pinned.
++static BOOL nvmtl_res2_depth_movable(NVMTLTexture *t) {
++    static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_RES2_DEPTH"); on = !(e && e[0] == '0'); }
++    const MTLPixelFormat f = t->_fmt;
++    return on && (f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth24Unorm_Stencil8
++                  || f == MTLPixelFormatDepth32Float_Stencil8)
++        && (t->_i.mtl_type == 2 || t->_i.mtl_type == 3) && !(t->_resid & (1ull << 62));
++}
+ static BOOL nvmtl_res2_movable(NVMTLTexture *t) {
+     return !t->_parent && !t->_viewParent && !t->_backBuf && !t->_heap && !t->_subHeap && !t->_surf && !t->_vramOn && !t->_ownView
+         && !t->_shareable && !__atomic_load_n(&t->_nviews, __ATOMIC_ACQUIRE) && t->_i.img && !t->_i.placed && t->_i.usage
+-        && !t->_i.vfl && t->_i.samples <= 1 && !(t->_i.usage & 0x20u )
++        && !t->_i.vfl && t->_i.samples <= 1 && (!(t->_i.usage & 0x20u) || nvmtl_res2_depth_movable(t))
+         // the move rebuilds _i.view and the slot only: a swizzled or depth-only view of the old image would outlive it,
+         // and the slot rewrite would drop the swizzle (tools/check_rehome_views.py)
+         && !t->_swzView && !t->_sampledDepthView;
+@@ -586,12 +597,17 @@ static void nvmtl_res2_note_use(NVMTLTexture *t) {
+             os_unfair_lock_unlock(&gRes2RegLock);
+             if (!nvmtl_res2_pressure_hook) nvmtl_res2_pressure_hook = nvmtl_res2_pressure;
+             if (!nvmtl_res2_evict_hook) nvmtl_res2_evict_hook = nvmtl_res2_evict;
++            if (!nvmtl_res2_reap_hook) nvmtl_res2_reap_hook = nvmtl_res2_reap;
+         }
+     }
+     if (t->_i.sysmem && !__atomic_load_n(&t->_rstate, __ATOMIC_ACQUIRE) && !__atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)
+         && __atomic_load_n(&t->_lruReg, __ATOMIC_ACQUIRE) && nvmtl_res2_on() && nvmtl_res2_movable(t))
+         __atomic_store_n(&t->_wantOn, 1, __ATOMIC_RELEASE);
+ }
++// A texture joins the LRU when it is made, not only at its first use: one the app makes and never draws with was never
++// listed, so it could never leave VRAM (manosaba: 14 idle 53 MB depth targets, 740 MB of the card). It starts as used
++// now, so it is a victim only after the usual cold time.
++void nvmtl_res2_note_new(NVMTLTexture *t) { if (t && nvmtl_res2_on()) nvmtl_res2_note_use(t); }
+ static dispatch_queue_t gRes2Q; static _Atomic int gRes2Pending, gRes2Scan; static _Atomic uint64_t gRes2LastNs;
+ static void nvmtl_res2_pass(void);
+ static os_unfair_lock gRes2PassLock = OS_UNFAIR_LOCK_INIT;
+@@ -712,6 +728,7 @@ static void nvmtl_res3_note_use(NVMTLBuffer *b) {
+             os_unfair_lock_unlock(&gRes2RegLock);
+             if (!nvmtl_res2_pressure_hook) nvmtl_res2_pressure_hook = nvmtl_res2_pressure;
+             if (!nvmtl_res2_evict_hook) nvmtl_res2_evict_hook = nvmtl_res2_evict;
++            if (!nvmtl_res2_reap_hook) nvmtl_res2_reap_hook = nvmtl_res2_reap;
+         }
+     }
+     if (b->_b.sysmem && !__atomic_load_n(&b->_rstate, __ATOMIC_ACQUIRE) && !__atomic_load_n(&b->_wantOn, __ATOMIC_ACQUIRE)
+@@ -757,7 +774,9 @@ static void nvmtl_res2_pass(void) {
+         const uint32_t ps = r2_purge(o);
+         const uint64_t lu = __atomic_load_n(r2_last(o), __ATOMIC_RELAXED);
+         if (!r2_sys(o)) {
+-            if (lu + (want ? 0 : gRes2Cold) <= tick && (ps == 0 || ps == MTLPurgeableStateNonVolatile) && !__atomic_load_n(r2_refs(o), __ATOMIC_ACQUIRE)) [cold addObject:o];
++            // Under pressure a victim still has to be idle for a few ticks: a texture listed when it was made (nvmtl_res2_note_new)
++            // is usually filled right after, and one used a moment ago would only come back hot.
++            if (lu + (want ? 32 : gRes2Cold) <= tick && (ps == 0 || ps == MTLPurgeableStateNonVolatile) && !__atomic_load_n(r2_refs(o), __ATOMIC_ACQUIRE)) [cold addObject:o];
+         } else if (__atomic_load_n(r2_want(o), __ATOMIC_ACQUIRE) || lu + gRes2Hot >= tick) [hot addObject:o];
+     }
+     [cold sortUsingComparator:^NSComparisonResult(id a, id b) { uint64_t x = *r2_last(a), y = *r2_last(b); return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame; }];
+@@ -1521,8 +1540,104 @@ static void nvmtl_probe_cmp(const uint8_t *a, const uint8_t *b, double *d, int *
+ static IMP nvmtl_pp_orig[3];
+ static BOOL nvmtl_direct_present(NVMTLTexture *t, dispatch_block_t action, BOOL own);
+ static void nvmtl_present_probe(NVMTLTexture *t);
++// NVMTL_PACE_LOG=1 (with NVMTL_PROCESS_ENV=1): one line per frame the app presents itself, in
++// $TMPDIR/nvmtl-pace-PID.log: when the app asked, when the present was handed over and when it returned (ns,
++// CLOCK_MONOTONIC_RAW), and the total time and count of -[CAMetalLayer nextDrawable] calls so far, so frame pacing
++// (stutter) can be split into: app cadence, waiting for the GPU, the present itself, waiting for a free drawable.
++static int nvmtl_pace_on(void) {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("NVMTL_PACE_LOG"); on = nvmtl_process_env_on() && e && e[0] == '1'; }
++    return on;
++}
++static _Atomic uint64_t nvmtl_nd_ns, nvmtl_nd_n;
++static IMP nvmtl_nd_orig;
++static id nvmtl_nd_next(id s, SEL c) {
++    { static int said; if (!said++) { CAMetalLayer *l = s;
++        nvlog_every("pace log: layer %p maximumDrawableCount %lu displaySyncEnabled %d presentsWithTransaction %d drawableSize %.0fx%.0f framebufferOnly %d",
++                    (__bridge void *)l, (unsigned long)l.maximumDrawableCount, (int)l.displaySyncEnabled, (int)l.presentsWithTransaction,
++                    l.drawableSize.width, l.drawableSize.height, (int)l.framebufferOnly); } }
++    const uint64_t a = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    id r = ((id (*)(id, SEL))nvmtl_nd_orig)(s, c);
++    atomic_fetch_add(&nvmtl_nd_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - a); atomic_fetch_add(&nvmtl_nd_n, 1);
++    return r;
++}
++// NVMTL_TEX_CENSUS=1 (with NVMTL_PROCESS_ENV=1): every 10 s, the live textures made by newTextureWithDescriptor,
++// grouped by shape, format, usage and placement, largest groups first: what fills VRAM and what was pushed out of it.
++static int nvmtl_tex_census_on(void) {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("NVMTL_TEX_CENSUS"); on = nvmtl_process_env_on() && e && e[0] == '1'; }
++    return on;
++}
++static NSHashTable *gTexCensus; static os_unfair_lock gTexCensusLock = OS_UNFAIR_LOCK_INIT;
++void nvmtl_tex_census_add(NVMTLTexture *t) {
++    if (!nvmtl_tex_census_on() || !t) return;
++    os_unfair_lock_lock(&gTexCensusLock);
++    if (!gTexCensus) gTexCensus = [NSHashTable weakObjectsHashTable];
++    [gTexCensus addObject:t];
++    os_unfair_lock_unlock(&gTexCensusLock);
++}
++static void nvmtl_tex_census_tick(void) {
++    if (!nvmtl_tex_census_on()) return;
++    static _Atomic uint64_t next; const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    uint64_t n = atomic_load(&next);
++    if (now < n || !atomic_compare_exchange_strong(&next, &n, now + 10000000000ull)) return;
++    static dispatch_queue_t q; static dispatch_once_t once;
++    dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.census", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
++    dispatch_async(q, ^{ @autoreleasepool {
++        NSArray *all; os_unfair_lock_lock(&gTexCensusLock); all = gTexCensus.allObjects; os_unfair_lock_unlock(&gTexCensusLock);
++        NSMutableDictionary<NSString *, NSMutableArray *> *g = [NSMutableDictionary new];
++        uint64_t vram = 0, sys = 0, rt = 0, cold = 0, twin = 0; const uint64_t tick = atomic_load(&gRes2Tick);
++        for (NVMTLTexture *t in all) {
++            if (t->_parent || t->_viewParent || !t->_i.alloc) continue;   // views share their parent's image
++            const nvk_image *i = &t->_i; const uint64_t b = i->alloc, tw = t->_stTwin.alloc;
++            const BOOL isCold = __atomic_load_n(&t->_lastUse, __ATOMIC_RELAXED) + 600 <= tick;
++            if (i->sysmem) sys += b; else vram += b;
++            if (t->_usage & MTLTextureUsageRenderTarget) rt += b;
++            if (isCold) cold += b;
++            twin += tw;
++            // why it cannot move (bits): 1 parent/view, 2 backing buffer, 4 heap, 8 IOSurface, 16 vramOn/ownView, 32 shareable, 64 views of it,
++            // 128 placed/vfl/no usage, 256 multisample, 512 depth rule, 1024 swizzle view, 2048 sampled-depth view, 4096 bindless, 8192 not registered
++            const unsigned why = ((t->_parent || t->_viewParent) ? 1 : 0) | (t->_backBuf ? 2 : 0) | ((t->_heap || t->_subHeap) ? 4 : 0) | (t->_surf ? 8 : 0)
++                | ((t->_vramOn || t->_ownView) ? 16 : 0) | (t->_shareable ? 32 : 0) | (__atomic_load_n(&t->_nviews, __ATOMIC_ACQUIRE) ? 64 : 0)
++                | ((i->placed || i->vfl || !i->usage) ? 128 : 0) | (i->samples > 1 ? 256 : 0) | (((i->usage & 0x20u) && !nvmtl_res2_depth_movable(t)) ? 512 : 0)
++                | (t->_swzView ? 1024 : 0) | (t->_sampledDepthView ? 2048 : 0) | ((t->_resid & (1ull << 62)) ? 4096 : 0)
++                | (__atomic_load_n(&t->_lruReg, __ATOMIC_ACQUIRE) ? 0 : 8192);
++            NSString *k = [NSString stringWithFormat:@"%ux%u vk%u m%u l%u s%u pin%x %s%s%s %s", i->w, i->h, i->fmt, i->mips, i->layers, i->samples ? i->samples : 1, why,
++                           (t->_usage & MTLTextureUsageRenderTarget) ? "RT" : "", (t->_usage & MTLTextureUsageShaderWrite) ? "SW" : "",
++                           tw ? "+twin" : "", i->sysmem ? "SYS" : "vram"];
++            NSMutableArray *e = g[k]; if (!e) g[k] = e = [@[@0ull, @0ull, @0ull] mutableCopy];
++            e[0] = @([e[0] unsignedLongLongValue] + 1); e[1] = @([e[1] unsignedLongLongValue] + b + tw); e[2] = @([e[2] unsignedLongLongValue] + (isCold ? 1 : 0));
++        }
++        uint64_t iv = 0, is = 0; nvmtl_vk_mem_split(&iv, &is);
++        nvlog_every("tex census: %lu textures; VRAM %llu MB, system %llu MB; render targets %llu MB; storage twins %llu MB; cold (600 ticks) %llu MB; "
++                    "all images %llu MB VRAM + %llu MB system; graveyard %llu MB VRAM; free VRAM %llu MB",
++                    (unsigned long)all.count, (unsigned long long)(vram >> 20), (unsigned long long)(sys >> 20), (unsigned long long)(rt >> 20),
++                    (unsigned long long)(twin >> 20), (unsigned long long)(cold >> 20), (unsigned long long)(iv >> 20), (unsigned long long)(is >> 20),
++                    (unsigned long long)(gGraveVram >> 20), (unsigned long long)(nvmtl_vk_vram_free_now() >> 20));
++        NSArray *keys = [g keysSortedByValueUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [b[1] compare:a[1]]; }];
++        for (NSUInteger j = 0; j < keys.count && j < 24; j++) { NSArray *e = g[keys[j]];
++            nvlog_every("tex census:   %4llu x %-44s %7.1f MB (%llu cold)", [e[0] unsignedLongLongValue], [keys[j] UTF8String], [e[1] unsignedLongLongValue] / 1048576.0, [e[2] unsignedLongLongValue]); }
++    } });
++}
++static void nvmtl_pace_line(uint64_t take, uint64_t hand, uint64_t done, int waited) {
++    static FILE *f; static long bytes; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static unsigned lines;
++    pthread_mutex_lock(&mu);
++    if (!f) { char fp[512]; const char *td = getenv("TMPDIR"); snprintf(fp, sizeof fp, "%s/nvmtl-pace-%d.log", td && *td ? td : "/tmp", (int)getpid()); f = fopen(fp, "a"); }
++    if (f && bytes < (16 << 20)) {
++        bytes += fprintf(f, "P %llu %llu %llu %d %llu %llu\n", (unsigned long long)take, (unsigned long long)hand, (unsigned long long)done, waited,
++                         (unsigned long long)atomic_load(&nvmtl_nd_ns), (unsigned long long)atomic_load(&nvmtl_nd_n));
++        if (!(++lines & 31)) fflush(f);
++    }
++    pthread_mutex_unlock(&mu);
++}
+ static BOOL nvmtl_pp_take(id d, int which, dispatch_block_t action) {
+     const int own = t_nvmtl_presenting != 0;
++    if (!own) nvmtl_tex_census_tick();
++    if (!own && nvmtl_pace_on()) {
++        const uint64_t take = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); dispatch_block_t inner = action;
++        action = ^{ const uint64_t h = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); inner();
++                    nvmtl_pace_line(take, h, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), 1); };
++    }
+     if (nvmtl_probe_on()) {
+         static _Atomic uint64_t n[2]; const uint64_t k = ++n[own];
+         if (k <= 3 || (k & (k - 1)) == 0) {
+@@ -1556,6 +1671,11 @@ void nvmtl_pp_install(void) {
+         SEL sel[3] = { @selector(present), @selector(presentAtTime:), @selector(presentAfterMinimumDuration:) }; IMP imp[3] = { (IMP)nvmtl_pp_present, (IMP)nvmtl_pp_at, (IMP)nvmtl_pp_after };
+         for (int i = 0; i < 3; i++) { Method m = class_getInstanceMethod(k, sel[i]); if (m) nvmtl_pp_orig[i] = method_setImplementation(m, imp[i]); }
+         nvlog("direct presents: wait for the command buffer that writes the drawable");
++        if (nvmtl_pace_on()) {
++            Class l = NSClassFromString(@"CAMetalLayer"); Method m = l ? class_getInstanceMethod(l, @selector(nextDrawable)) : NULL;
++            if (m) nvmtl_nd_orig = method_setImplementation(m, (IMP)nvmtl_nd_next);
++            nvlog("pace log: on (nextDrawable %s)", m ? "timed" : "not found");
++        }
+     });
+ }
+ static _Atomic uint64_t nvmtl_probe_rec;   // drawables recorded for presentation, in commit order
+@@ -1606,7 +1726,7 @@ - (NSUInteger)tailSizeInBytes { const nvmtl_vk_sparse_info *si = _i.sparse; retu
+ #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+ - (MTLTextureSparseTier)sparseTextureTier { const nvmtl_vk_sparse_info *si = _i.sparse; return (MTLTextureSparseTier)(si ? nvmtl_sparse_tier(si->strict) : 0u); }   // macOS 26; the build targets 15
+ #pragma clang diagnostic pop
+-+ (instancetype)alloc { nvmtl_tex_objs_made++; return [super alloc]; }
+++ (instancetype)alloc { nvmtl_tex_objs_made++; id o = [super alloc]; nvmtl_tex_census_add(o); return o; }
+ - (void)setResponsibleProcess:(int)pid { static int said; if (!said++) nvlog("setResponsibleProcess: pid %d on a texture - per-process attribution is not kept; nothing to set (said once)", pid); }
+ - (unsigned long long)protectionOptions { return 0; }
+ - (NSUInteger)allocatedSize { nvk_image *i = [self nvi]; if (i->alloc) return (NSUInteger)i->alloc;
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index f176dec..9f10b34 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -2383,6 +2383,10 @@ static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud
+ uint64_t (*nvmtl_reclaim_hook)(uint64_t need);
+ void (*nvmtl_res2_pressure_hook)(uint64_t want);
+ uint64_t (*nvmtl_res2_evict_hook)(uint64_t want);
++void (*nvmtl_res2_reap_hook)(void);
++// Set by the Metal layer around the creation of a colour texture the app renders to (MTLTextureUsageRenderTarget).
++static __thread int t_rt_hint;
++void nvmtl_vk_rt_hint(int on) { t_rt_hint = on; }
+ static uint64_t g_res2_evict_calls, g_res2_evict_won;
+ static int nvmtl_res2_evict_off(void) {
+     static int off = -1;
+@@ -2586,6 +2590,35 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
+                       (unsigned long long)g_res2_evict_won, (unsigned long long)g_res2_evict_calls); }
+         }
+     }
++    // A render target in system memory is drawn across PCIe every frame, and depth and multisample images never move
++    // back (nvmtl_res2_movable). manosaba on the 2 GB MX250: its depth and colour targets spilled, 50 -> 13 -> 3 fps.
++    // The single retry above rarely wins: the evicted textures give their VRAM back only once the GPU has copied
++    // them out, behind the frame in flight, and the free figure it judges by is the whole card on this budget. So an
++    // attachment keeps reaping and retrying for up to NVMTL_RT_EVICT_WAIT_MS (default 500 ms), evicting again every
++    // 50 ms, before it spills: one hitch at a scene load instead of a slow game.
++    const int keep = (!strcmp(what, "depth") || !strcmp(what, "multisample") || t_rt_hint);
++    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && keep && nvmtl_res2_evict_hook && !t_in_reclaim && !nvmtl_res2_evict_off()) {
++        static long long limit = -1;
++        if (limit < 0) { const char *e = getenv("NVMTL_RT_EVICT_WAIT_MS"); limit = e && *e ? atoll(e) : 500; }
++        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); uint64_t lastEvict = t0, now = t0; unsigned tries = 0, evicts = 0;
++        while (limit > 0 && now - t0 < (uint64_t)limit * 1000000ull) {
++            if (now - lastEvict >= 50000000ull) {
++                t_in_reclaim = 1; (void)nvmtl_res2_evict_hook(mr->size | (1ull << 63)); t_in_reclaim = 0; lastEvict = now; evicts++;
++            }
++            usleep(2000);
++            if (nvmtl_res2_reap_hook) nvmtl_res2_reap_hook();
++            mai.memoryTypeIndex = (uint32_t)mt;
++            r = pvkAllocateMemory(g_dev, &mai, NULL, mem); tries++;
++            if (r == VK_SUCCESS) break;
++            now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++        }
++        if (limit > 0) { static unsigned said; static uint64_t won, lost; if (r == VK_SUCCESS) won++; else lost++;
++            if (said++ < 16 || said % 256 == 0)
++                nvlog("residency: %s %s image (%llu MB) waited %.0f ms for evicted VRAM (%u retries, %u evictions) -> %s (%llu kept in VRAM, %llu spilled)",
++                      t_rt_hint ? "render-target" : "attachment", what, (unsigned long long)(mr->size >> 20),
++                      (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, tries, evicts, r == VK_SUCCESS ? "VRAM" : "system memory",
++                      (unsigned long long)won, (unsigned long long)lost); }
++    }
+     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+         int mt2 = -1;
+         for (uint32_t i = 0; i < g_memp.memoryTypeCount; i++)
+@@ -9098,8 +9131,15 @@ int nvmtl_vk_mig_batch_end(void)
+ }
+ int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_out)
+ {
++    // Depth and stencil images move too (2D and 2D arrays, one sample): manosaba keeps a 53 MB Depth32Float_Stencil8 target
++    // for each of its 16 character renders, 846 MB of a 2 GB card, 14 of them idle, and they could not leave VRAM.
++    const int ds = (i && (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) ? 1 : 0;
++    const VkImageAspectFlags asp = !ds ? VK_IMAGE_ASPECT_COLOR_BIT
++        : i->fmt == VK_FORMAT_D16_UNORM || i->fmt == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
++        : i->fmt == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT
++        : i->fmt == VK_FORMAT_D24_UNORM_S8_UINT || i->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : 0;
+     if (g_state != 1 || !i || !i->img || i->placed || !i->usage || i->vfl || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
+-        || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
++        || (ds && (!asp || (i->mtl_type != 2 && i->mtl_type != 3)))) return -1;
+     if (!to_sysmem == !i->sysmem) return 1;
+     const uint32_t t = i->mtl_type, mips = i->mips ? i->mips : 1, nl = t == 7 ? 1 : (i->layers ? i->layers : 1);
+     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (VkImageCreateFlags)i->vkflags,
+@@ -9121,16 +9161,16 @@ int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_o
+     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)mt };
+     if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS) { pvkDestroyImage(g_dev, img, NULL); return to_sysmem ? -1 : 1; }
+     if (pvkBindImageMemory(g_dev, img, mem, 0) != VK_SUCCESS) goto fail;
+-    { VkComponentMapping swz = nvmtl_a8_mapping(a8);
++    { VkComponentMapping swz = ds ? (VkComponentMapping){ 0 } : nvmtl_a8_mapping(a8);
+       VkImageViewType vt = t == 0 ? VK_IMAGE_VIEW_TYPE_1D : t == 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : t == 3 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                          : t == 5 ? VK_IMAGE_VIEW_TYPE_CUBE : t == 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : t == 7 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+       VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, img, vt, (VkFormat)i->fmt, swz,
+-                                    { VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, nl } };
++                                    { asp, 0, mips, 0, nl } };
+       if (pvkCreateImageView(g_dev, &vci, NULL, &view) != VK_SUCCESS) goto fail; }
+     const VkImageLayout was = (VkImageLayout)i->layout;
+     if (was != VK_IMAGE_LAYOUT_UNDEFINED) {
+         nvk_cmdbuf c0, *cp = t_mig_batch; if (!cp) { if (nvmtl_vk_cmd_begin(NULL, &c0)) goto fail; cp = &c0; }
+-        const VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, nl };
++        const VkImageSubresourceRange rr = { asp, 0, mips, 0, nl };
+         VkImageMemoryBarrier b[2] = {
+             { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+               was, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)i->img, rr },
+@@ -9140,7 +9180,7 @@ int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_o
+         VkImageCopy reg[16]; const uint32_t nm = mips > 16 ? 16 : mips;
+         for (uint32_t m = 0; m < nm; m++) {
+             const uint32_t w = i->w >> m ? i->w >> m : 1, h = i->h >> m ? i->h >> m : 1, d = t == 7 ? (i->layers >> m ? i->layers >> m : 1) : 1;
+-            reg[m] = (VkImageCopy){ { VK_IMAGE_ASPECT_COLOR_BIT, m, 0, nl }, { 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, m, 0, nl }, { 0, 0, 0 }, { w, h, d } };
++            reg[m] = (VkImageCopy){ { asp, m, 0, nl }, { 0, 0, 0 }, { asp, m, 0, nl }, { 0, 0, 0 }, { w, h, d } };
+         }
+         pvkCmdCopyImage(cp->cb, (VkImage)i->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, nm, reg);
+         VkImageMemoryBarrier a = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index 87d26c2..dd6ef3c 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -231,6 +231,7 @@ int  nvmtl_vk_cap_float32_filtering(void);   /* MTLDevice capability answers dec
+ int  nvmtl_vk_cap_float32_msaa(void);
+ int  nvmtl_vk_cap_pull_model(void);
+ int  nvmtl_vk_image_create_ms_storage(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, nvk_image *out);
++void nvmtl_vk_rt_hint(int on);
+ int  nvmtl_vk_image_create_ms_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_image *out);
+ int  nvmtl_vk_depth_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, nvk_image *out);
+ int  nvmtl_vk_pipeline_create_vin_ms(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend, const void *vin, uint32_t samples, void *out);

@@ -1,0 +1,12 @@
+[package]
+name = "nvhw"
+description = "NVIDIA Pascal (GP10x) hardware definitions and bring-up logic, no_std"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+pmu-trace = []

@@ -1,0 +1,55 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -358,6 +358,9 @@
+     return on;
+ }
+ 
++// NVMTLSurfacesFenced: the process's loader keeps every reader of a surface waiting itself (NVMTLSurfacePending), so command
++// buffers report "scheduled" when they are submitted even though their surfaces are copied out later.
++static _Atomic int g_surfaces_fenced;
+ @implementation NVMTLCommandBuffer (EventSubmission)
+ - (void)nvmtlReserveQueue {
+     if (_reservation) return;
+@@ -412,7 +415,7 @@
+     for (NVMTLTexture *s in part->surfaces) {
+         if (s == drawable || !after) continue;
+         NVMTLTexture *r = s->_parent ? s->_parent : s;
+-        if (r->_lazyDirty) continue;   // whoever is to read it waits for this command buffer (nvmtl_lazy_publish)
++        if (r->_lazyDirty || (atomic_load(&g_surfaces_fenced) && IOSurfaceGetPlaneCount(r->_surf) <= 1)) continue;   // whoever is to read it waits for this command buffer (nvmtl_lazy_publish)
+         if (after == 1 || (r->_surf && !r->_vramOn && (after != 3 || IOSurfaceGetPlaneCount(r->_surf) > 1))) _scheduleAfterPublish = YES;
+     }
+     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
+@@ -951,7 +954,32 @@
+     if (how && r && r->_lazyNew) { r->_lazyNew = NO; g_lazy_size[nvmtl_lazy_slot(nvmtl_lazy_size_of(r))].shown += 1; }
+     os_unfair_lock_unlock(&g_lazy_lock);
+     if (r) nvmtl_lazy_publish(r);
++}
++__attribute__((visibility("default"))) void NVMTLSurfacesFenced(int on) { atomic_store(&g_surfaces_fenced, on); nvlog("surfaces: readers are kept waiting %s", on ? "by the loader" : "here"); }
++// What a reader of the surface has to wait for right now: NULL if its pixels are there, else a token for NVMTLSurfacePendingWait
++// (any thread, once; wait 0 only lets go of it). shown: it is about to be shown.
++__attribute__((visibility("default"))) void *NVMTLSurfacePending(IOSurfaceRef s, int shown) {
++    if (!s) return NULL;
++    NSMutableArray *waits = nil; NVMTLTexture *r = nil;
++    if (atomic_load(&g_lazy_on)) {
++        os_unfair_lock_lock(&g_lazy_lock); r = [g_lazy_tex objectForKey:@(IOSurfaceGetID(s))];
++        if (shown && r && r->_lazyNew) { r->_lazyNew = NO; g_lazy_size[nvmtl_lazy_slot(nvmtl_lazy_size_of(r))].shown += 1; }
++        os_unfair_lock_unlock(&g_lazy_lock);
++    }
++    @synchronized ([NVMTLCommandBuffer class]) {
++        for (id queue in nvmtl_surface_writers.keyEnumerator) for (unsigned plane = 0; plane < MAX(1u, (unsigned)IOSurfaceGetPlaneCount(s)); plane++) {
++            NVMTLPendingSurfaceWrite *write = [[nvmtl_surface_writers objectForKey:queue] objectForKey:@(((unsigned long long)IOSurfaceGetID(s) << 8) | plane)];
++            NVMTLCommandBuffer *cb = write ? write->buffer : nil;
++            if (cb && !cb->_executionDone) { if (!waits) waits = [NSMutableArray new]; [waits addObject:cb]; }
++        }
++    }
++    if (r && __atomic_load_n(&r->_lazyDirty, __ATOMIC_ACQUIRE)) { if (!waits) waits = [NSMutableArray new]; [waits addObject:r]; }
++    return (void *)CFBridgingRetain(waits);
+ }
++__attribute__((visibility("default"))) void NVMTLSurfacePendingWait(void *token, int wait) {
++    NSArray *waits = token ? CFBridgingRelease(token) : nil;
++    if (wait) for (id o in waits) { if ([o isKindOfClass:[NVMTLTexture class]]) nvmtl_lazy_publish(o); else [(NVMTLCommandBuffer *)o nvmtlWaitExecuted]; }
++}
+ static void nvmtl_pump_buffers_sync(void) {
+     @synchronized ([NVMTLCommandBuffer class]) {
+         if (nvmtl_pumping) return;

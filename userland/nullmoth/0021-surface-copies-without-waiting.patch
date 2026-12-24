@@ -1,0 +1,210 @@
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -33,6 +33,7 @@
+                  void *pool; size_t poff, poollen; /* NVMTL_IMAGE_POOL: the pool block this image lives in and its reserved range */
+                  size_t hz_off, hz_len;   /* placed: the image's byte range of mem, for the hazard model (0 = all of mem) */
+                  void *sparse;   /* a sparse image (NVMTL_SPARSE_TEXTURES=1): its nvmtl_vk_sparse_info, freed with the image */
++                 uint32_t cq_want, cq_have;   /* early copy-queue copies: the last one prepared and the last one finished */
+                  uint8_t hz_ut; } nvk_image;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
+ #define NVMTL_NVAR 16
+ #define NVMTL_NVAR_MAX 4096
+@@ -137,6 +138,8 @@
+                  /* the encoder's depth bounds (setDepthTestMinBound:maxBound:), re-emitted when a pipeline that has them as
+                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
+                  uint8_t db_on; float db_lo, db_hi;
++                 /* surfaces this command buffer drew that the copy queue takes as soon as it finishes, submitted together with it */
++                 unsigned ncq; struct { nvk_image *img; void *vk, *dst; uint32_t row, aspect, seq; } cq[4];
+                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
+                } nvk_cmdbuf;
+ int  nvmtl_vk_init(void);
+@@ -348,7 +351,7 @@
+ int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
+ int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
+ int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
+-int  nvmtl_vk_copyq_prepare(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache);
++int  nvmtl_vk_copyq_prepare(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache, int early);
+ int  nvmtl_vk_copyq_read(nvk_image *img, size_t row_bytes, nvk_buffer *dst);
+ /* Records the copy of a whole colour image into stage (tightly stored rows of row_bytes) at the end of c. Non-zero: not possible. */
+ int  nvmtl_vk_cmd_image_preread(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, nvk_buffer *stage);
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -8665,7 +8665,82 @@
+     for (unsigned i = 0; i < p->nhold; i++) if (p->hold[i] && nvmtl_pre_release_hook) nvmtl_pre_release_hook(p->hold[i]);
+     p->nhold = 0;
+ }
+-struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; };
++struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; struct nvmtl_cqslot *cq; };
++// Early copies: a thread of their own submits a surface's copy as soon as the command buffer that drew it finishes and does
++// not wait for it, so the copy engine goes from one surface to the next. WAS: submitted and waited for by the completion
++// thread, one surface after another, so a browser frame of a dozen surfaces ended up to 8 ms after its last draw. Not a
++// semaphore between the queues: nvkmd/pascal resolves waits on another channel on the CPU, inside vkQueueSubmit.
++// NVMTL_COPY_EARLY=0: as before.
++typedef struct nvmtl_cqslot { VkCommandPool pool; VkCommandBuffer cb; VkFence fence, drawn; int made, busy, state; } nvmtl_cqslot;   // state: 1 submitted, -1 not
++static pthread_cond_t g_cqslot_cond = PTHREAD_COND_INITIALIZER;
++static nvmtl_cqslot g_cqslot[32]; static pthread_mutex_t g_cqslot_mu = PTHREAD_MUTEX_INITIALIZER, g_cq_submit_mu = PTHREAD_MUTEX_INITIALIZER;
++static int nvmtl_copy_early_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_COPY_EARLY"); on = !(e && e[0] == '0'); } return on; }
++static void nvmtl_cqslot_put(nvmtl_cqslot *s) { pthread_mutex_lock(&g_cqslot_mu); s->busy = 0; pthread_mutex_unlock(&g_cqslot_mu); }
++// A slot with c's copies recorded, or NULL: then the completion thread copies them.
++static nvmtl_cqslot *nvmtl_cqslot_record(nvk_cmdbuf *c)
++{
++    if (!c->ncq || !g_cqueue) return NULL;
++    nvmtl_cqslot *s = NULL;
++    pthread_mutex_lock(&g_cqslot_mu);
++    for (unsigned i = 0; i < sizeof g_cqslot / sizeof g_cqslot[0]; i++) if (!g_cqslot[i].busy) { s = &g_cqslot[i]; s->busy = 1; break; }
++    pthread_mutex_unlock(&g_cqslot_mu);
++    if (!s) return NULL;
++    VkResult r = VK_SUCCESS;
++    if (!s->made) {
++        VkCommandPoolCreateInfo pi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g_cqfam };
++        VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; void *made = NULL;
++        if (!s->pool) r = pvkCreateCommandPool(g_dev, &pi, NULL, &s->pool);
++        VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
++        if (r == VK_SUCCESS && !s->cb && (r = nvmtl_opaque_AllocateCommandBuffers(g_dev, &ai, &made)) == VK_SUCCESS) s->cb = made;
++        if (r == VK_SUCCESS && !s->fence) r = pvkCreateFence(g_dev, &fi, NULL, &s->fence);
++        if (r == VK_SUCCESS) s->made = 1;
++    } else r = pvkResetFences(g_dev, 1, &s->fence);
++    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
++    if (r == VK_SUCCESS) r = pvkBeginCommandBuffer(s->cb, &bi);
++    if (r == VK_SUCCESS) {
++        for (unsigned i = 0; i < c->ncq; i++) {
++            VkBufferImageCopy bic = { 0, c->cq[i].row, 0, { c->cq[i].aspect, 0, 0, 1 }, { 0, 0, 0 }, { c->cq[i].img->w, c->cq[i].img->h, 1 } };
++            pvkCmdCopyImageToBuffer(s->cb, (VkImage)c->cq[i].vk, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkBuffer)c->cq[i].dst, 1, &bic);
++        }
++        r = pvkEndCommandBuffer(s->cb);
++    }
++    if (r == VK_SUCCESS) return s;
++    nvmtl_cqslot_put(s);
++    return NULL;
++}
++static void nvmtl_cqslot_run(void *arg)   // the copy thread
++{
++    nvmtl_cqslot *const s = arg; VkResult r = VK_TIMEOUT;
++    while (r == VK_TIMEOUT && g_state == 1) r = pvkWaitForFences(g_dev, 1, &s->drawn, VK_TRUE, 500000000ull);
++    if (r == VK_SUCCESS && g_state == 1 && g_cqueue) {
++        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &s->cb, 0, NULL };
++        pthread_mutex_lock(&g_cq_submit_mu);
++        r = pvkQueueSubmit(g_cqueue, 1, &si, s->fence);
++        pthread_mutex_unlock(&g_cq_submit_mu);
++        if (r != VK_SUCCESS) nvlog("vk: copy queue submit -> %d - surfaces are copied after their command buffer", r);
++    } else r = VK_ERROR_DEVICE_LOST;
++    pthread_mutex_lock(&g_cqslot_mu); s->state = r == VK_SUCCESS ? 1 : -1; pthread_cond_broadcast(&g_cqslot_cond); pthread_mutex_unlock(&g_cqslot_mu);
++}
++static void nvmtl_cqslot_start(nvmtl_cqslot *s, VkFence drawn)   // in submission order: a surface drawn twice keeps its last copy
++{
++    static dispatch_once_t once; static dispatch_queue_t q;
++    dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.copy", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
++    s->drawn = drawn; s->state = 0;
++    dispatch_async_f(q, s, nvmtl_cqslot_run);
++}
++// After the fence the copy thread waits for too, before that fence and the images can go.
++static void nvmtl_cqslot_wait(nvmtl_cqslot *s, nvk_cmdbuf *c)
++{
++    pthread_mutex_lock(&g_cqslot_mu);
++    while (!s->state) pthread_cond_wait(&g_cqslot_cond, &g_cqslot_mu);
++    const int state = s->state;
++    pthread_mutex_unlock(&g_cqslot_mu);
++    if (state < 0) { nvmtl_cqslot_put(s); return; }   // cq_have stays behind: copied by the completion thread
++    const VkResult r = pvkWaitForFences(g_dev, 1, &s->fence, VK_TRUE, 2000000000ull);
++    if (r != VK_SUCCESS) { nvlog("vk: early copy -> %d - frames go through the graphics queue from now on", r); g_cqueue = VK_NULL_HANDLE; return; }
++    for (unsigned i = 0; i < c->ncq; i++) __atomic_store_n(&c->cq[i].img->cq_have, c->cq[i].seq, __ATOMIC_RELEASE);
++    nvmtl_cqslot_put(s);
++}
+ nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
+ void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
+ void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
+@@ -8758,12 +8833,15 @@
+         }
+     }
+     cbs[ncb++] = c->cb;
++    nvmtl_cqslot *cq = nvmtl_cqslot_record(c);
+     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, ncb, cbs, 0, NULL };
+     c->wseq = wseq;
+     nvmtl_wit_control(wseq);
+     const uint64_t sE = nvmtl_perf_now();
+     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
+     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
++    if (cq && result == VK_SUCCESS) nvmtl_cqslot_start(cq, fence);
++    else if (cq) { nvmtl_cqslot_put(cq); cq = NULL; }
+     /* Keep the software sequence in the same order as actual queue submissions.
+        A later submit must never acquire an earlier lifetime sequence. */
+     c->fx_seq = nvmtl_life_submit();
+@@ -8779,7 +8857,7 @@
+         nvmtl_fx_dump("queue submit failed");
+         return -2;
+     }
+-    f->fence = fence;
++    f->fence = fence; f->cq = cq;
+     return 0;
+ }
+ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
+@@ -8839,6 +8917,8 @@
+         }
+         return -2;
+     }
++    const uint64_t host_after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (f->cq) { nvmtl_cqslot_wait(f->cq, c); f->cq = NULL; }   // before anything this command buffer used can go
+     // Every submit up to this one has completed (one in-order queue): dead images whose last possible reader was
+     // among them can go now (NVMTL_IMAGE_GRACE).
+     if (c->fx_seq) { pthread_mutex_lock(&g_grace_lock); if (c->fx_seq > g_cmd_finished_seq) __atomic_store_n(&g_cmd_finished_seq, c->fx_seq, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_grace_lock);
+@@ -8860,7 +8940,7 @@
+                       NVMTL_WIT_LOST_MAX, getprogname());
+         } else c->wseq = 0;
+     }
+-    c->timing.host_after_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    c->timing.host_after_ns = host_after;
+     if (c->timing_pool && c->timing.clock.valid) {
+         uint64_t pair[4] = {0};
+         VkResult qr = pvkGetQueryPoolResults(g_dev, (VkQueryPool)c->timing_pool, 0, 2,
+@@ -9647,7 +9727,7 @@
+ }
+ // Copy engine: a drawable is copied into its surface after the fence of the command buffer that drew it, while graphics
+ // already works on the next frame. prepare goes at the end of that command buffer; read runs on the completion thread.
+-int nvmtl_vk_copyq_prepare(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache)
++int nvmtl_vk_copyq_prepare(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache, int early)
+ {
+     if (!g_cqueue || !c->cb || !nvmtl_preread_pages(img, row_bytes, base, bytes, cache)) return -1;
+     VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+@@ -9656,10 +9736,20 @@
+         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, { nvmtl_barrier_aspect(img), 0, 1, 0, 1 } };
+     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toSrc);
+     img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    uint32_t want = 0;
++    if (early && nvmtl_copy_early_on() && c->ncq < sizeof c->cq / sizeof c->cq[0]) {
++        static _Atomic uint32_t seq; const unsigned i = c->ncq++;
++        while (!(want = atomic_fetch_add(&seq, 1) + 1)) ;
++        c->cq[i].img = img; c->cq[i].vk = img->img; c->cq[i].dst = cache->buf; c->cq[i].seq = want;
++        c->cq[i].row = (uint32_t)(row_bytes / (img->bpp ? img->bpp : 4)); c->cq[i].aspect = nvmtl_copy_aspect(img);
++    }
++    __atomic_store_n(&img->cq_want, want, __ATOMIC_RELEASE);
+     return 0;
+ }
+ int nvmtl_vk_copyq_read(nvk_image *img, size_t row_bytes, nvk_buffer *dst)
+ {
++    const uint32_t want = __atomic_load_n(&img->cq_want, __ATOMIC_ACQUIRE);
++    if (want && want == __atomic_load_n(&img->cq_have, __ATOMIC_ACQUIRE)) return 0;   // copied already
+     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static VkCommandPool pool; static VkCommandBuffer cb; static VkFence fence;
+     const size_t bpp = img->bpp ? img->bpp : 4;
+     if (!g_cqueue || g_state != 1 || !dst->buf) return -1;
+@@ -9682,7 +9772,7 @@
+         r = pvkEndCommandBuffer(cb);
+     }
+     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb, 0, NULL };
+-    if (r == VK_SUCCESS) r = pvkQueueSubmit(g_cqueue, 1, &si, fence);
++    if (r == VK_SUCCESS) { pthread_mutex_lock(&g_cq_submit_mu); r = pvkQueueSubmit(g_cqueue, 1, &si, fence); pthread_mutex_unlock(&g_cq_submit_mu); }
+     if (r == VK_SUCCESS) r = pvkWaitForFences(g_dev, 1, &fence, VK_TRUE, 2000000000ull);
+     if (r != VK_SUCCESS) { nvlog("vk: copy queue -> %d - frames go through the graphics queue from now on", r); g_cqueue = VK_NULL_HANDLE; }
+     pthread_mutex_unlock(&mu);
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1981,7 +1981,7 @@
+     // engine too, while graphics draws the next one; smaller ones are not worth a copy channel. NVMTL_COPY_SURFACES=0: drawables only.
+     static int surfaces = -1; if (surfaces < 0) { const char *e = getenv("NVMTL_COPY_SURFACES"); surfaces = !(e && e[0] == '0'); }
+     const BOOL queue = presented || (surfaces && (size_t)r->_i.h * row >= (1u << 20));
+-    r->_prereadQueue = queue && nvmtl_surfout_import() && !nvmtl_vk_copyq_prepare(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages);
++    r->_prereadQueue = queue && nvmtl_surfout_import() && !nvmtl_vk_copyq_prepare(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages, !presented);
+     r->_prereadDirect = r->_prereadQueue || (nvmtl_surfout_import() && !nvmtl_vk_cmd_image_preread_host(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages));
+     if (!r->_prereadDirect && nvmtl_vk_cmd_image_preread(c, &r->_i, row, &r->_preread)) return 0;
+     if (nvmtl_probe_on()) { static _Atomic uint64_t n[3]; const int m = r->_prereadQueue ? 0 : r->_prereadDirect ? 1 : 2; const uint64_t k = ++n[m];

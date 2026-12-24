@@ -1,0 +1,316 @@
+diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+index 19c610bcaa0..ffe1e06a3ba 100644
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -28,6 +28,7 @@ enum DebugFlags {
+     Annotate,
+     NoUgpr,
+     Cycles,
++    Sm50Crs,
+ }
+ 
+ pub struct Debug {
+@@ -54,6 +55,7 @@ impl Debug {
+                 "annotate" => flags |= 1 << DebugFlags::Annotate as u8,
+                 "nougpr" => flags |= 1 << DebugFlags::NoUgpr as u8,
+                 "cycles" => flags |= 1 << DebugFlags::Cycles as u8,
++                "sm50crs" => flags |= 1 << DebugFlags::Sm50Crs as u8,
+                 unk => eprintln!("Unknown NAK_DEBUG flag \"{}\"", unk),
+             }
+         }
+@@ -91,6 +93,11 @@ pub trait GetDebugFlags {
+     fn cycles(&self) -> bool {
+         self.debug_flags() & (1 << DebugFlags::Cycles as u8) != 0
+     }
++
++    /// SM50-62: keep SSY/PBK/PCNT around warp-uniform control flow too
++    fn sm50_crs_always(&self) -> bool {
++        self.debug_flags() & (1 << DebugFlags::Sm50Crs as u8) != 0
++    }
+ }
+ 
+ pub static DEBUG: OnceLock<Debug> = OnceLock::new();
+@@ -581,6 +588,9 @@ fn nak_compile_shader_internal(
+         pass!(s, opt_jump_thread);
+     } else {
+         pass!(s, opt_crs);
++        if !DEBUG.sm50_crs_always() {
++            pass!(s, opt_jump_thread);
++        }
+     }
+ 
+     s.remove_annotations();
+diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/nak/calc_instr_deps.rs
+index c89c3357686..5e0a86944df 100644
+--- a/src/nouveau/compiler/nak/calc_instr_deps.rs
++++ b/src/nouveau/compiler/nak/calc_instr_deps.rs
+@@ -1048,8 +1048,16 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
+             // of 2 after every instruction which has an exec latency.  Perhaps
+             // it has something to do with .yld?  In any case, the extra 2
+             // cycles aren't worth the chance of weird bugs.
++            let nop_delay = if sm.sm() < 70 {
++                crate::sm50::sm50_lat().flow_nop
++            } else {
++                2
++            };
++            if nop_delay == 0 {
++                return [instr].into();
++            }
+             let mut nop = Instr::new(OpNop { label: None });
+-            nop.deps.set_delay(2);
++            nop.deps.set_delay(nop_delay);
+             [instr, nop].into()
+         } else {
+             [instr].into()
+diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+index 7f5c94ab878..3a105ed1a91 100644
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -426,6 +426,36 @@ impl<'a> ShaderFromNir<'a> {
+         self.info.max_crs_depth = max(self.info.max_crs_depth, crs_depth);
+     }
+ 
++    // SM50-62: warp-uniform control flow needs no CRS entry; plain BRA is
++    // enough and avoids SSY/PBK/PCNT (each a 13-cycle flow instruction).  A
++    // loop only goes stack-free when neither its breaks nor its continues are
++    // divergent, so a BRA out of the loop can never leave a PCNT behind.
++    fn sm50_uniform_cf(&self) -> bool {
++        self.sm.sm() < 70 && !DEBUG.sm50_crs_always()
++    }
++
++    fn if_needs_crs(&self, nb: &nir_block, ni: &nir_if) -> bool {
++        if !self.sm50_uniform_cf() {
++            return true;
++        }
++        unsafe {
++            nir_def_is_divergent_at_use_block(
++                ni.condition.ssa,
++                nb as *const nir_block as *mut nir_block,
++            )
++        }
++    }
++
++    fn loop_needs_crs(&self, nl: &nir_loop) -> bool {
++        !self.sm50_uniform_cf() || nl.divergent_break || nl.divergent_continue
++    }
++
++    fn pop_crs_if_top(&mut self, target: &nir_block, sync_type: SyncType) {
++        if self.crs.last() == Some(&(target.index, sync_type)) {
++            self.crs.pop();
++        }
++    }
++
+     fn pop_crs(&mut self, target: &nir_block, sync_type: SyncType) {
+         if let Some((top_index, top_sync_type)) = self.crs.pop() {
+             assert!(top_index == target.index);
+@@ -4378,7 +4408,10 @@ impl<'a> ShaderFromNir<'a> {
+ 
+         if self.sm.sm() < 70
+             && nb.cf_node.prev().is_none()
+-            && nb.parent().as_loop().is_some()
++            && nb
++                .parent()
++                .as_loop()
++                .is_some_and(|nl| self.loop_needs_crs(nl))
+         {
+             b.push_op(OpPCnt {
+                 target: self.get_block_label(nb),
+@@ -4438,12 +4471,16 @@ impl<'a> ShaderFromNir<'a> {
+ 
+         if self.sm.sm() < 70 {
+             if let Some(ni) = nb.following_if() {
+-                let fb = ni.following_block();
+-                b.push_op(OpSSy {
+-                    target: self.get_block_label(fb),
+-                });
+-                self.push_crs(fb, SyncType::Sync);
+-            } else if let Some(nl) = nb.following_loop() {
++                if self.if_needs_crs(nb, ni) {
++                    let fb = ni.following_block();
++                    b.push_op(OpSSy {
++                        target: self.get_block_label(fb),
++                    });
++                    self.push_crs(fb, SyncType::Sync);
++                }
++            } else if let Some(nl) =
++                nb.following_loop().filter(|nl| self.loop_needs_crs(nl))
++            {
+                 let fb = nl.following_block();
+                 b.push_op(OpPBk {
+                     target: self.get_block_label(fb),
+@@ -4570,7 +4607,7 @@ impl<'a> ShaderFromNir<'a> {
+ 
+         if self.sm.sm() < 70 {
+             let next_block = ni.cf_node.next().unwrap().as_block().unwrap();
+-            self.pop_crs(next_block, SyncType::Sync);
++            self.pop_crs_if_top(next_block, SyncType::Sync);
+         }
+     }
+ 
+@@ -4582,7 +4619,7 @@ impl<'a> ShaderFromNir<'a> {
+     ) {
+         self.parse_cf_list(ssa_alloc, phi_map, nl.iter_body());
+ 
+-        if self.sm.sm() < 70 {
++        if self.sm.sm() < 70 && self.loop_needs_crs(nl) {
+             let header = nl.iter_body().next().unwrap().as_block().unwrap();
+             self.pop_crs(header, SyncType::Cont);
+             let next_block = nl.cf_node.next().unwrap().as_block().unwrap();
+diff --git a/src/nouveau/compiler/nak/opt_jump_thread.rs b/src/nouveau/compiler/nak/opt_jump_thread.rs
+index b484fde8b9a..561b71383c4 100644
+--- a/src/nouveau/compiler/nak/opt_jump_thread.rs
++++ b/src/nouveau/compiler/nak/opt_jump_thread.rs
+@@ -73,7 +73,11 @@ fn jump_thread(func: &mut Function) -> bool {
+         let block_label = func.blocks[i].label;
+         match &func.blocks[i].instrs[..] {
+             [instr] => {
+-                if instr.is_branch_always_taken() {
++                // SM50 Sync/Brk/Cont pop the CRS stack, so they cannot be
++                // cloned into another block.
++                if instr.is_branch_always_taken()
++                    && matches!(instr.op, Op::Bra(_) | Op::Exit(_))
++                {
+                     // Upholds invariant 2 because we updated the branch above
+                     replacements.insert(block_label, clone_branch(&instr.op));
+                 }
+@@ -126,6 +130,11 @@ fn rewrite_cfg(func: &mut Function) {
+                 Op::Bra(bra) => {
+                     builder.add_edge(block.label, bra.target);
+                 }
++                Op::Sync(OpSync { target })
++                | Op::Brk(OpBrk { target })
++                | Op::Cont(OpCont { target }) => {
++                    builder.add_edge(block.label, *target);
++                }
+                 Op::Exit(_) => (),
+                 _ => unreachable!(),
+             };
+diff --git a/src/nouveau/compiler/nak/sm50.rs b/src/nouveau/compiler/nak/sm50.rs
+index 69f53702eaf..3b40bcaaab8 100644
+--- a/src/nouveau/compiler/nak/sm50.rs
++++ b/src/nouveau/compiler/nak/sm50.rs
+@@ -9,6 +9,59 @@ use crate::legalize::{
+ use mesa_util::bitview::*;
+ use rustc_hash::FxHashMap;
+ use std::ops::Range;
++use std::sync::OnceLock;
++
++/// SM50-62 latency model.  The defaults are the original guesses;
++/// NAK_SM50_LAT="key=value,..." overrides them for hardware experiments
++/// (keys: alu, pred, dpu, dpu_pred, flow, war, paw, flow_nop).
++pub struct Sm50Lat {
++    pub alu: u32,
++    pub pred: u32,
++    pub dpu: u32,
++    pub dpu_pred: u32,
++    pub flow: u32,
++    pub war: u32,
++    pub paw: u32,
++    pub flow_nop: u8,
++}
++
++pub fn sm50_lat() -> &'static Sm50Lat {
++    static LAT: OnceLock<Sm50Lat> = OnceLock::new();
++    LAT.get_or_init(|| {
++        let mut l = Sm50Lat {
++            alu: 6,
++            pred: 13,
++            dpu: 13,
++            dpu_pred: 14,
++            flow: 13,
++            war: 4,
++            paw: 13,
++            flow_nop: 2,
++        };
++        if let Ok(s) = std::env::var("NAK_SM50_LAT") {
++            for kv in s.split(',') {
++                let Some((k, v)) = kv.split_once('=') else {
++                    continue;
++                };
++                let Ok(v) = v.trim().parse::<u32>() else {
++                    continue;
++                };
++                match k.trim() {
++                    "alu" => l.alu = v,
++                    "pred" => l.pred = v,
++                    "dpu" => l.dpu = v,
++                    "dpu_pred" => l.dpu_pred = v,
++                    "flow" => l.flow = v,
++                    "war" => l.war = v,
++                    "paw" => l.paw = v,
++                    "flow_nop" => l.flow_nop = v.min(15) as u8,
++                    unk => eprintln!("Unknown NAK_SM50_LAT key \"{unk}\""),
++                }
++            }
++        }
++        l
++    })
++}
+ 
+ pub fn instr_latency(_sm: u8, op: &Op, dst_idx: usize) -> u32 {
+     let file = match &op.dsts_as_slice()[dst_idx] {
+@@ -17,6 +70,7 @@ pub fn instr_latency(_sm: u8, op: &Op, dst_idx: usize) -> u32 {
+         Dst::Reg(reg) => reg.file(),
+     };
+ 
++    let lat = sm50_lat();
+     let (gpr_latency, pred_latency) = match op {
+             // Double-precision float ALU
+             Op::DAdd(_)
+@@ -31,9 +85,9 @@ pub fn instr_latency(_sm: u8, op: &Op, dst_idx: usize) -> u32 {
+             | Op::HSet2(_)
+             | Op::HSetP2(_)
+             | Op::HMnMx2(_) => {
+-                (13, 14)
++                (lat.dpu, lat.dpu_pred)
+             }
+-            _ => (6, 13)
++            _ => (lat.alu, lat.pred)
+     };
+ 
+     // This is BS and we know it
+@@ -42,7 +96,7 @@ pub fn instr_latency(_sm: u8, op: &Op, dst_idx: usize) -> u32 {
+         RegFile::Pred => pred_latency,
+         RegFile::UGPR | RegFile::UPred => panic!("No uniform registers"),
+         RegFile::Bar => 0, // Barriers have a HW scoreboard
+-        RegFile::Carry => 6,
++        RegFile::Carry => lat.alu,
+         RegFile::Mem => panic!("Not a register"),
+     }
+ }
+@@ -107,7 +161,7 @@ impl ShaderModel for ShaderModel50 {
+             | Op::Exit(_)
+             | Op::Bar(_)
+             | Op::Kill(_)
+-            | Op::OutFinal(_) => 13,
++            | Op::OutFinal(_) => sm50_lat().flow,
+             _ => 1,
+         }
+     }
+@@ -131,7 +185,7 @@ impl ShaderModel for ShaderModel50 {
+     ) -> u32 {
+         // We assume the source gets read in the first 4 cycles.  We don't know
+         // how quickly the write will happen.  This is all a guess.
+-        4
++        sm50_lat().war
+     }
+ 
+     fn waw_latency(
+@@ -148,11 +202,15 @@ impl ShaderModel for ShaderModel50 {
+     }
+ 
+     fn paw_latency(&self, _write: &Op, _dst_idx: usize) -> u32 {
+-        13
++        sm50_lat().paw
+     }
+ 
+     fn latency_upper_bound(&self) -> u32 {
+-        14
++        let l = sm50_lat();
++        [14, l.alu, l.pred, l.dpu, l.dpu_pred, l.war, l.paw]
++            .into_iter()
++            .max()
++            .unwrap()
+     }
+ 
+     fn worst_latency(&self, write: &Op, dst_idx: usize) -> u32 {

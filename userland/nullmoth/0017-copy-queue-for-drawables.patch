@@ -1,0 +1,204 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index f791547..ff3518b 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -383,7 +383,7 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+             if (++r->_unshown > 8) r->_presented = NO;
+             else { if (!part->unshown) part->unshown = [NSMutableSet new]; [part->unshown addObject:t]; continue; }
+         }
+-        const uint64_t serial = [t nvmtlPreread:&_c];
++        const uint64_t serial = [t nvmtlPreread:&_c presented:_present && r == (_present->_parent ?: _present)];
+         if (!serial) continue;
+         if (!part->prereads) part->prereads = [NSMapTable strongToStrongObjectsMapTable];
+         [part->prereads setObject:@(serial) forKey:t];
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index 529c8a3..e46ae62 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -58,7 +58,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
+   uint32_t _baseSlice, _baseLevel;
+   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
+   nvk_buffer _vramBuf; BOOL _vramOn;
+-  nvk_buffer _preread; size_t _prereadRow; uint64_t _prereadSerial; BOOL _prereadDirect, _prereadAgain, _presented; unsigned _unshown;   // the last readback recorded with a command buffer (nvmtlPreread:)
++  nvk_buffer _preread; size_t _prereadRow; uint64_t _prereadSerial; BOOL _prereadDirect, _prereadAgain, _presented, _prereadQueue; unsigned _unshown;   // the last readback recorded with a command buffer (nvmtlPreread:)
+   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
+   BOOL _stex;
+   uint64_t _resid;
+@@ -70,7 +70,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
+ - (void *)nvsampleview;
+ - (void)nvmtlSurfaceIn;
+ - (BOOL)nvmtlSurfaceOut;
+-- (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c;
++- (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c presented:(BOOL)presented;
+ - (BOOL)nvmtlSurfaceOutPreread:(uint64_t)serial;
+ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
+ @end
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 0b17c06..7bc429b 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1734,7 +1734,7 @@ - (void)nvmtlSurfaceIn {
+ }
+ // A private image of a surface, copied out with the command buffer that drew it. Returns the copy's serial, 0 when the
+ // surface is copied out after the fence as before. NVMTL_PREREAD=0 turns it off.
+-- (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c {
++- (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c presented:(BOOL)presented {
+     static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_PREREAD"); on = !(e && e[0] == '0'); }
+     static _Atomic uint64_t serial;
+     NVMTLTexture *r = _parent ? _parent : self;
+@@ -1748,13 +1748,18 @@ - (uint64_t)nvmtlPreread:(nvk_cmdbuf *)c {
+     // Straight into the surface when its pages can be imported; only the lock that moves the seed is left for later.
+     // The base address stays valid without a lock; the import keeps the pages wired.
+     uint8_t *start = IOSurfaceGetBaseAddress(r->_surf), *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+-    r->_prereadDirect = nvmtl_surfout_import() && !nvmtl_vk_cmd_image_preread_host(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages);
++    r->_prereadQueue = presented && nvmtl_surfout_import() && !nvmtl_vk_copyq_prepare(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages);
++    r->_prereadDirect = r->_prereadQueue || (nvmtl_surfout_import() && !nvmtl_vk_cmd_image_preread_host(c, &r->_i, row, base, IOSurfaceGetAllocSize(r->_surf) - (size_t)(base - start), &r->_hostPages));
+     if (!r->_prereadDirect && nvmtl_vk_cmd_image_preread(c, &r->_i, row, &r->_preread)) return 0;
+     r->_prereadRow = row;
+     return r->_prereadSerial = atomic_fetch_add(&serial, 1) + 1;
+ }
+ static __thread uint64_t t_preread;   // the serial of the copy the part being published made
+-- (BOOL)nvmtlSurfaceOutPreread:(uint64_t)serial { t_preread = serial; const BOOL ok = [self nvmtlSurfaceOutDirtied:NO]; t_preread = 0; return ok; }
++- (BOOL)nvmtlSurfaceOutPreread:(uint64_t)serial {
++    NVMTLTexture *r = _parent ? _parent : self;
++    // refused: read back below as if nothing had been prepared
++    if (serial && serial == r->_prereadSerial && r->_prereadQueue && nvmtl_vk_copyq_read(&r->_i, r->_prereadRow, &r->_hostPages)) serial = 0;
++    t_preread = serial; const BOOL ok = [self nvmtlSurfaceOutDirtied:NO]; t_preread = 0; return ok; }
+ - (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
+ // A re-mark after the commit's (nvmtlSurfaceOutDirtied:) that found the accelerator lock taken is retried here, off the
+ // completion thread: a CPU lock that paged the surface off between the commit's two marks would otherwise leave its
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 4cb6f5f..f176dec 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -153,7 +153,7 @@ static int g_atomic64_buffer, g_atomic64_shared;
+ static int g_coop_matrix, g_float16, g_vulkan_memory_model, g_vulkan_memory_device_scope, g_storage16, g_uniform_storage16;
+ static int g_bindless;
+ static VkPhysicalDeviceMemoryProperties g_memp;
+-static uint32_t g_qfam = UINT32_MAX;
++static uint32_t g_qfam = UINT32_MAX, g_cqfam = UINT32_MAX; static VkQueue g_cqueue;
+ static uint32_t g_timestamp_bits;
+ static PFN_vkGetCalibratedTimestampsEXT pvkGetCalibratedTimestampsEXT;
+ static nvmtl_gpu_clock g_gpu_clock;
+@@ -1223,7 +1223,13 @@ static int nvmtl_vk_initialize(void)
+     g_timestamp_bits = qf[g_qfam].timestampValidBits;
+ 
+     float prio = 1.0f;
+-    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_qfam, 1, &prio };
++    // A transfer-only family is a copy engine beside graphics (NVK on PascalGPU 0.9.5): finished frames leave through it.
++    g_cqfam = UINT32_MAX;
++    { const char *e = getenv("NVMTL_COPY_QUEUE");
++      for (uint32_t i = 0; i < qn && !(e && e[0] == '0'); i++)
++          if ((qf[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qf[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) { g_cqfam = i; break; } }
++    VkDeviceQueueCreateInfo qci[2] = { { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_qfam, 1, &prio },
++                                       { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_cqfam, 1, &prio } };
+ 
+     static const char *kWant[17] = { "VK_EXT_extended_dynamic_state3", "VK_EXT_depth_clip_enable", "VK_EXT_memory_budget",
+                                     "VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations",
+@@ -1529,7 +1535,7 @@ static int nvmtl_vk_initialize(void)
+     nvlog("vk: alphaToCoverage always, alphaToOne %s", g_a2one ? "AVAILABLE" : "ABSENT");
+     nvlog("vk: tessellation %s, vertex-stage stores %s", g_tess ? "AVAILABLE" : "ABSENT", supported.vertexPipelineStoresAndAtomics ? "on" : "off");
+     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, g_dyn3 ? (const void *)&dyn3 : (const void *)&v11, 0,
+-                               1, &qci, 0, NULL, next, next ? exts : NULL, &enabled };
++                               g_cqfam == UINT32_MAX ? 1 : 2, qci, 0, NULL, next, next ? exts : NULL, &enabled };
+     { extern int nvmtl_process_is_game(void);   // Game Mode on a PC: raise this game process's GPU channel group (NVMTL_GAME_GPU_PRIORITY=1)
+       const int gm_service = access("/Library/NullMoth/gamemode/nullmoth-gamemode-policy.py", R_OK) == 0;
+       const char *gm_raise = nvmtl_game_switch(getenv("NVMTL_GAME_GPU_PRIORITY"), gm_service);
+@@ -1644,6 +1650,7 @@ static int nvmtl_vk_initialize(void)
+             g_dsr_depth_modes, g_dsr_stencil_modes, g_dsr_indep, g_dsr_indep_none); }
+     nvlog("vk: apps-dyn dynamic vertex strides (vkCmdBindVertexBuffers2): %s", pvkCmdBindVertexBuffers2 ? "yes" : "NO — MTLBufferLayoutStrideDynamic pipelines are refused");
+     pvkGetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
++    if (g_cqfam != UINT32_MAX) pvkGetDeviceQueue(g_dev, g_cqfam, 0, &g_cqueue);
+ 
+     atomic_store(&g_up_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
+     g_state = 1;
+@@ -9585,20 +9592,66 @@ int nvmtl_vk_cmd_image_preread(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes,
+     nvmtl_cmd_preread(c, img, row_bytes, bpp, stage);
+     return 0;
+ }
+-int nvmtl_vk_cmd_image_preread_host(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache)
++// Whether the surface's pages are (now) imported into cache and hold the image's rows.
++static int nvmtl_preread_pages(nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache)
+ {
+     const size_t bpp = img->bpp ? img->bpp : 4;
+-    if (!g_host_import || !c->cb || !img->img || img->bw > 1 || img->bh > 1 || img->samples > 1 || !img->h || row_bytes % bpp || row_bytes < (size_t)img->w * bpp) return -1;
++    if (!g_host_import || !img->img || img->bw > 1 || img->bh > 1 || img->samples > 1 || !img->h || row_bytes % bpp || row_bytes < (size_t)img->w * bpp) return 0;
+     if (g_host_align) bytes &= ~(g_host_align - 1);   // never import past the surface's allocation
+-    if ((size_t)(img->h - 1) * row_bytes + (size_t)img->w * bpp > bytes) return -1;
+-    if (!cache->buf || cache->map != base || cache->size != bytes) {
+-        // only pages that stay imported: the GPU still writes them when this returns
+-        if (cache->buf) return -1;
+-        if (atomic_fetch_add(&g_host_pages_kept, (uint64_t)bytes) + bytes > nvmtl_host_pages_cap() || nvmtl_vk_buffer_import_host(base, bytes, cache)) {
+-            atomic_fetch_sub(&g_host_pages_kept, (uint64_t)bytes); memset(cache, 0, sizeof *cache); return -1;
+-        }
++    if ((size_t)(img->h - 1) * row_bytes + (size_t)img->w * bpp > bytes) return 0;
++    if (cache->buf) return cache->map == base && cache->size == bytes;   // others may still be written by the GPU
++    if (atomic_fetch_add(&g_host_pages_kept, (uint64_t)bytes) + bytes > nvmtl_host_pages_cap() || nvmtl_vk_buffer_import_host(base, bytes, cache)) {
++        atomic_fetch_sub(&g_host_pages_kept, (uint64_t)bytes); memset(cache, 0, sizeof *cache); return 0;
+     }
+-    nvmtl_cmd_preread(c, img, row_bytes, bpp, cache);
++    return 1;
++}
++// Copy engine: a drawable is copied into its surface after the fence of the command buffer that drew it, while graphics
++// already works on the next frame. prepare goes at the end of that command buffer; read runs on the completion thread.
++int nvmtl_vk_copyq_prepare(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache)
++{
++    if (!g_cqueue || !c->cb || !nvmtl_preread_pages(img, row_bytes, base, bytes, cache)) return -1;
++    VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
++        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
++        (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, { nvmtl_barrier_aspect(img), 0, 1, 0, 1 } };
++    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toSrc);
++    img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    return 0;
++}
++int nvmtl_vk_copyq_read(nvk_image *img, size_t row_bytes, nvk_buffer *dst)
++{
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static VkCommandPool pool; static VkCommandBuffer cb; static VkFence fence;
++    const size_t bpp = img->bpp ? img->bpp : 4;
++    if (!g_cqueue || g_state != 1 || !dst->buf) return -1;
++    pthread_mutex_lock(&mu);
++    VkResult r = VK_SUCCESS;
++    if (!fence) {
++        VkCommandPoolCreateInfo pi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g_cqfam };
++        VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++        if (!pool) r = pvkCreateCommandPool(g_dev, &pi, NULL, &pool);
++        VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
++        void *made = NULL;
++        if (r == VK_SUCCESS && !cb && (r = nvmtl_opaque_AllocateCommandBuffers(g_dev, &ai, &made)) == VK_SUCCESS) cb = made;
++        if (r == VK_SUCCESS) r = pvkCreateFence(g_dev, &fi, NULL, &fence);
++    } else r = pvkResetFences(g_dev, 1, &fence);
++    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
++    if (r == VK_SUCCESS) r = pvkBeginCommandBuffer(cb, &bi);
++    if (r == VK_SUCCESS) {
++        VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
++        pvkCmdCopyImageToBuffer(cb, img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkBuffer)dst->buf, 1, &bic);
++        r = pvkEndCommandBuffer(cb);
++    }
++    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb, 0, NULL };
++    if (r == VK_SUCCESS) r = pvkQueueSubmit(g_cqueue, 1, &si, fence);
++    if (r == VK_SUCCESS) r = pvkWaitForFences(g_dev, 1, &fence, VK_TRUE, 2000000000ull);
++    if (r != VK_SUCCESS) { nvlog("vk: copy queue -> %d - frames go through the graphics queue from now on", r); g_cqueue = VK_NULL_HANDLE; }
++    pthread_mutex_unlock(&mu);
++    return r == VK_SUCCESS ? 0 : -1;
++}
++int nvmtl_vk_cmd_image_preread_host(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache)
++{
++    if (!c->cb || !nvmtl_preread_pages(img, row_bytes, base, bytes, cache)) return -1;
++    nvmtl_cmd_preread(c, img, row_bytes, img->bpp ? img->bpp : 4, cache);
+     return 0;
+ }
+ // The readback counterpart of nvmtl_vk_image_write_host: the GPU copies the image straight into the surface's own
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index a23ac9e..87d26c2 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -347,6 +347,8 @@ extern void (*nvmtl_pre_submit_hook)(void);
+ int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
+ int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
+ int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
++int  nvmtl_vk_copyq_prepare(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, void *base, size_t bytes, nvk_buffer *cache);
++int  nvmtl_vk_copyq_read(nvk_image *img, size_t row_bytes, nvk_buffer *dst);
+ /* Records the copy of a whole colour image into stage (tightly stored rows of row_bytes) at the end of c. Non-zero: not possible. */
+ int  nvmtl_vk_cmd_image_preread(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, nvk_buffer *stage);
+ /* The same straight into the surface's own pages: bytes at base, imported once into cache. */

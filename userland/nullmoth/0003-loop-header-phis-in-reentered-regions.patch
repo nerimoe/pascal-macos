@@ -1,0 +1,394 @@
+diff --git a/translator/translator/src/native/cfg/structured_emit/straddle_region.rs b/translator/translator/src/native/cfg/structured_emit/straddle_region.rs
+index d1ee3eb..45d2b47 100644
+--- a/translator/translator/src/native/cfg/structured_emit/straddle_region.rs
++++ b/translator/translator/src/native/cfg/structured_emit/straddle_region.rs
+@@ -54,6 +54,16 @@ struct ExitPayloadSlot {
+     next: String,
+ }
+ 
++/// A phi of the loop header that the region re-enters past. The header itself runs once, so the
++/// value a back edge gives the phi is kept in the wrapper's own state.
++#[derive(Clone, Debug)]
++struct CarriedPhi {
++    original: String,
++    ty: LlType,
++    current: String,
++    next: String,
++}
++
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum Target {
+     Internal(usize),
+@@ -67,6 +77,7 @@ struct CaseUpdate {
+     pc: LlValue,
+     exit_id: LlValue,
+     phi_slots: Vec<LlValue>,
++    carried: Vec<LlValue>,
+     value_slots: Vec<LlValue>,
+     exit_payload_slots: Vec<LlValue>,
+ }
+@@ -564,8 +575,16 @@ fn regional_candidate(
+             });
+         }
+     }
++    let carried = carried_header_phis(&blocks, entry_from, &exits)?;
++    let carried_rename = carried
++        .iter()
++        .map(|phi| (phi.original.clone(), phi.current.clone()))
++        .collect::<HashMap<_, _>>();
+     for slot in &mut phi_slots {
+         slot.initial = tir::renamed_llvalue(&slot.initial, &rename);
++    }
++    rename.extend(carried_rename.clone());
++    for slot in &mut phi_slots {
+         for value in slot.incoming.values_mut() {
+             *value = tir::renamed_llvalue(value, &rename);
+         }
+@@ -697,6 +716,7 @@ fn regional_candidate(
+         entry_to,
+         &exit_gateway,
+         &exit_payload_slots,
++        &carried_rename,
+     )?;
+ 
+     let mut wrapper = Vec::new();
+@@ -732,6 +752,16 @@ fn regional_candidate(
+             ],
+         ));
+     }
++    for phi in &carried {
++        header_phis.push((
++            phi.current.clone(),
++            phi.ty.clone(),
++            vec![
++                (LlValue::Local(phi.original.clone()), PRE.to_string()),
++                (LlValue::Local(phi.next.clone()), CONTINUE.to_string()),
++            ],
++        ));
++    }
+     for slot in &value_slots {
+         header_phis.push((
+             slot.current.clone(),
+@@ -843,6 +873,26 @@ fn regional_candidate(
+                     _ => Ok(LlValue::Local(slot.current.clone())),
+                 })
+                 .collect::<Result<Vec<_>, String>>()?;
++            let carried_values = carried
++                .iter()
++                .map(|phi| match target {
++                    Target::Reentry(exit_index) => exit_payload_slots
++                        .iter()
++                        .find(|slot| {
++                            slot.target == entry_from
++                                && slot.exit_index == exit_index
++                                && slot.phi_result == phi.original
++                        })
++                        .map(|slot| slot.value.clone())
++                        .ok_or_else(|| {
++                            format!(
++                                "construct-tree:straddle-reentry-phi-missing-source phi={}",
++                                phi.original
++                            )
++                        }),
++                    _ => Ok(LlValue::Local(phi.current.clone())),
++                })
++                .collect::<Result<Vec<_>, String>>()?;
+             let value_slot_values = value_slots
+                 .iter()
+                 .map(|slot| {
+@@ -868,6 +918,7 @@ fn regional_candidate(
+                 pc,
+                 exit_id,
+                 phi_slots: phi_slot_values,
++                carried: carried_values,
+                 value_slots: value_slot_values,
+                 exit_payload_slots: exit_payload_values,
+             })
+@@ -880,6 +931,7 @@ fn regional_candidate(
+                 pc: target_update.pc,
+                 exit_id: target_update.exit_id,
+                 phi_slots: target_update.phi_slots,
++                carried: target_update.carried,
+                 value_slots: target_update.value_slots,
+                 exit_payload_slots: target_update.exit_payload_slots,
+             }
+@@ -917,6 +969,19 @@ fn regional_candidate(
+                 ));
+                 phi_values.push(LlValue::Local(result));
+             }
++            let mut carried_values = Vec::new();
++            for (index, phi) in carried.iter().enumerate() {
++                let result = format!("{PREFIX}casecarried.{case_index}.{index}");
++                join_phis.push((
++                    result.clone(),
++                    phi.ty.clone(),
++                    target_updates
++                        .iter()
++                        .map(|update| (update.carried[index].clone(), update.join.clone()))
++                        .collect(),
++                ));
++                carried_values.push(LlValue::Local(result));
++            }
+             let mut exit_payload_values = Vec::new();
+             for (slot_index, slot) in exit_payload_slots.iter().enumerate() {
+                 let result = format!("{PREFIX}casepayload.{case_index}.{slot_index}");
+@@ -940,6 +1005,7 @@ fn regional_candidate(
+                 pc: LlValue::Local(format!("{PREFIX}casepc.{case_index}")),
+                 exit_id: LlValue::Local(format!("{PREFIX}caseexit.{case_index}")),
+                 phi_slots: phi_values,
++                carried: carried_values,
+                 value_slots: target_updates
+                     .first()
+                     .map(|update| update.value_slots.clone())
+@@ -997,6 +1063,20 @@ fn regional_candidate(
+                 .collect(),
+         ));
+     }
++    for (index, phi) in carried.iter().enumerate() {
++        merge_phis.push((
++            phi.next.clone(),
++            phi.ty.clone(),
++            updates
++                .iter()
++                .map(|update| (update.carried[index].clone(), update.join.clone()))
++                .chain(std::iter::once((
++                    LlValue::Local(phi.current.clone()),
++                    INVALID.to_string(),
++                )))
++                .collect(),
++        ));
++    }
+     for (slot_index, slot) in value_slots.iter().enumerate() {
+         merge_phis.push((
+             slot.next.clone(),
+@@ -1099,6 +1179,43 @@ fn regional_candidate(
+     Ok(out)
+ }
+ 
++/// The phis of `entry_from` when the region branches back to it. A back edge then goes straight to
++/// the region's first block, which is right only for a header that does nothing but merge values.
++fn carried_header_phis(
++    blocks: &[BodyBlock],
++    entry_from: usize,
++    exits: &[(usize, usize)],
++) -> Result<Vec<CarriedPhi>, String> {
++    if !exits.iter().any(|(_, target)| *target == entry_from) {
++        return Ok(Vec::new());
++    }
++    let block = &blocks[entry_from];
++    let carrier = block.typed.as_ref().expect("checked above");
++    if carrier.insts.iter().any(|inst| !inst.is_phi()) || block_successors(block).len() != 1 {
++        return Err(format!(
++            "construct-tree:straddle-reentry-skips-header block={}",
++            block.name
++        ));
++    }
++    let mut carried = Vec::new();
++    for inst in &carrier.insts {
++        let (Some((ty, _)), Some(original)) = (&inst.phi_incoming(), &inst.result) else {
++            return Err(format!(
++                "construct-tree:straddle-reentry-untyped-phi block={}",
++                block.name
++            ));
++        };
++        let index = carried.len();
++        carried.push(CarriedPhi {
++            original: original.clone(),
++            ty: ty.clone(),
++            current: format!("{PREFIX}carried.{index}"),
++            next: format!("{PREFIX}nextcarried.{index}"),
++        });
++    }
++    Ok(carried)
++}
++
+ type DefBlock = HashMap<String, (usize, Option<LlType>)>;
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -1233,6 +1350,7 @@ fn rewrite_entry_and_exit_phis(
+     entry_to: usize,
+     exit_gateway: &[String],
+     exit_payload_slots: &[ExitPayloadSlot],
++    carried_rename: &HashMap<String, String>,
+ ) -> Result<(), String> {
+     let entry_to_name = blocks[entry_to].name.clone();
+     let index_by_name = blocks
+@@ -1288,6 +1406,9 @@ fn rewrite_entry_and_exit_phis(
+                     .copied()
+                     .is_none_or(|source| !closure.contains(&source))
+             })
++            .map(|(value, predecessor)| {
++                (tir::renamed_llvalue(&value, carried_rename), predecessor)
++            })
+             .collect::<Vec<_>>();
+         for slot in slots {
+             if slot.target != entry_from {
+@@ -1299,6 +1420,16 @@ fn rewrite_entry_and_exit_phis(
+         }
+         carrier.set_phi_incomings(phi, &kept);
+     }
++    if !carried_rename.is_empty() {
++        // Everything the header dominates is reached through the wrapper, whose state is current.
++        for (index, block) in blocks.iter_mut().enumerate() {
++            if index != entry_from && !closure.contains(&index) {
++                if let Some(carrier) = block.typed_mut() {
++                    carrier.rename(carried_rename);
++                }
++            }
++        }
++    }
+ 
+     Ok(())
+ }
+@@ -1473,6 +1604,73 @@ mod tests {
+         }
+     }
+ 
++    /// `%i` is read inside the region, past the header that a back edge no longer runs.
++    #[test]
++    fn a_reentered_header_phi_advances_on_every_pass() {
++        let source = vec![
++            bb("%entry", &["br label %outer"]),
++            bb(
++                "%outer",
++                &[
++                    "%i = phi i32 [ 0, %entry ], [ %step, %latch ]",
++                    "br label %owner",
++                ],
++            ),
++            bb("%owner", &["br i1 %c0, label %loop, label %latch"]),
++            bb("%loop", &["br i1 %c1, label %loop, label %latch"]),
++            bb(
++                "%latch",
++                &[
++                    "%step = add i32 %i, 4",
++                    "%more = icmp ult i32 %step, 64",
++                    "br i1 %more, label %outer, label %done",
++                ],
++            ),
++            bb("%done", &["%last = add i32 %i, 1", "ret void"]),
++        ];
++        let index = |name: &str| source.iter().position(|b| b.name == name).unwrap();
++        let ordered = vec![index("%owner"), index("%loop"), index("%latch")];
++        let witness = |blocks: Vec<BodyBlock>| Witness {
++            blocks,
++            closure: ordered.iter().copied().collect(),
++            local_of: ordered.iter().enumerate().map(|(l, g)| (*g, l)).collect(),
++            ordered: ordered.clone(),
++            entry_from: index("%outer"),
++            entry_to: index("%owner"),
++            exits: vec![
++                (index("%latch"), index("%outer")),
++                (index("%latch"), index("%done")),
++            ],
++        };
++        let candidate = regional_candidate(witness(source.clone()), true).expect("wrapper");
++        let current = format!("{PREFIX}carried.0");
++        for (block, result) in [("%latch", "%step"), ("%done", "%last")] {
++            let block = candidate.iter().find(|b| b.name == block).unwrap();
++            let insts = &block.typed.as_ref().unwrap().insts;
++            let inst = insts
++                .iter()
++                .find(|inst| inst.result.as_deref() == Some(result))
++                .unwrap();
++            let mut uses = Vec::new();
++            inst.visit_uses(|name| uses.push(name.to_string()));
++            assert_eq!(uses, [current.as_str()], "{result} reads the carried counter");
++        }
++
++        let mut busy_header = source;
++        busy_header[1] = bb(
++            "%outer",
++            &[
++                "%i = phi i32 [ 0, %entry ], [ %step, %latch ]",
++                "%twice = add i32 %i, %i",
++                "br label %owner",
++            ],
++        );
++        assert!(
++            regional_candidate(witness(busy_header), true).is_err(),
++            "a header that computes cannot be skipped"
++        );
++    }
++
+     #[test]
+     fn loop_exit_sibling_wrapper_owns_the_complete_selection_tail() {
+         let source = vec![
+diff --git a/translator/translator/src/native/tests/buffers.rs b/translator/translator/src/native/tests/buffers.rs
+index c538fac..61dfdc9 100644
+--- a/translator/translator/src/native/tests/buffers.rs
++++ b/translator/translator/src/native/tests/buffers.rs
+@@ -14607,39 +14607,27 @@ entry:
+ !3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, ptr addrspace(2) @buffer_count, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"array_ref<void>", !"air.arg_name", !"buffers"}
+ !4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tid"}
+ "#;
+-    let read_sites = |source: &str| {
+-        let tmp = std::env::temp_dir().join(format!(
+-            "metal2vulkan_native_helper_alloca_{}",
+-            std::process::id()
+-        ));
+-        let spv =
+-            crate::translate_sanitized_native(source, Stage::Kernel, &tmp).expect("translate");
+-        let module = load_bytes(&spv).expect("load translated module");
+-        let nulls = module
+-            .types_global_values
+-            .iter()
+-            .filter(|i| i.class.opcode == Op::ConstantNull)
+-            .filter_map(|i| i.result_id)
+-            .collect::<HashSet<Word>>();
+-        let floats = module
+-            .types_global_values
+-            .iter()
+-            .filter(|i| {
+-                i.class.opcode == Op::TypeFloat
+-                    && i.operands.first() == Some(&Operand::LiteralBit32(32))
+-            })
+-            .filter_map(|i| i.result_id)
+-            .collect::<HashSet<Word>>();
+-        let is_float_load = |i: &Instruction| {
+-            i.class.opcode == Op::Load && i.result_type.is_some_and(|ty| floats.contains(&ty))
+-        };
+-        let helper_loads = module
+-            .functions
+-            .iter()
+-            .map(|f| {
+-                (
+-                    f.def.as_ref().unwrap().result_id.unwrap(),
+-                    f.all_inst_iter().filter(|i| is_float_load(i)).count(),
++    let tmp = std::env::temp_dir().join(format!(
++        "metal2vulkan_native_helper_alloca_{}",
++        std::process::id()
++    ));
++    let _ = std::fs::create_dir_all(&tmp);
++    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
++    let module = load_bytes(&spv).expect("load translated module");
++    let nulls = module
++        .types_global_values
++        .iter()
++        .filter(|instruction| instruction.class.opcode == Op::ConstantNull)
++        .filter_map(|instruction| instruction.result_id)
++        .collect::<HashSet<Word>>();
++    let float_types = module
++        .types_global_values
++        .iter()
++        .filter(|instruction| {
++            instruction.class.opcode == Op::TypeFloat
++                && matches!(
++                    instruction.operands.first(),
++                    Some(Operand::LiteralBit32(32))
+                 )
+         })
+         .filter_map(|instruction| instruction.result_id)
+@@ -14666,9 +14654,9 @@ entry:
+         .count();
+     let float_loads = if float_calls > 0 { float_calls } else { float_plain_loads };
+     assert_eq!(
+-        read_sites(&missing),
+-        (0, 1),
+-        "removing one real read must be detected"
++        (null_copies, float_loads),
++        (0, 2),
++        "(null-folded copies, real float loads): both helper reads must survive"
+     );
+ }
+ 

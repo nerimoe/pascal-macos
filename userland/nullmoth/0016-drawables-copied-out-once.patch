@@ -1,0 +1,82 @@
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index 66a07f6..f791547 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -12,6 +12,7 @@ @interface NVMTLSubmissionPart : NSObject {
+ @public
+     nvk_cmdbuf commands;
+     NSSet *resources, *surfaces;
++    NSMutableSet *unshown;  // drawables another command buffer presents: not copied out by this one
+     NSMapTable *prereads;   // surface texture -> the serial of its copy recorded at the end of commands
+     NSArray *scratch;
+     id waitEvent, signalEvent;
+@@ -374,6 +375,14 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+     nvmtl_g79_flush(self);
+     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
+     if (!restart && _c.cb) for (NVMTLTexture *t in _surfDirty) {
++        NVMTLTexture *r = t->_parent ?: t;
++        // A drawable that command buffers have presented is copied out by the one that presents it. The Metal HUD draws
++        // and presents in its own, so each frame crossed PCIe twice (8 ms more at 2880x1800). An app that stops
++        // presenting that way gets every copy again after eight command buffers.
++        if (r->_presented && r != (_present ? (_present->_parent ?: _present) : nil)) {
++            if (++r->_unshown > 8) r->_presented = NO;
++            else { if (!part->unshown) part->unshown = [NSMutableSet new]; [part->unshown addObject:t]; continue; }
++        }
+         const uint64_t serial = [t nvmtlPreread:&_c];
+         if (!serial) continue;
+         if (!part->prereads) part->prereads = [NSMapTable strongToStrongObjectsMapTable];
+@@ -787,7 +796,10 @@ - (BOOL)nvmtlAdvancePart {
+             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
+             // surface work below, which takes the surface's own lock
+             NSMutableArray *settled = [NSMutableArray new];
+-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOutPreread:[[part->prereads objectForKey:texture] unsignedLongLongValue]]) published = NO;
++            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
++                if ([part->unshown containsObject:texture]) continue;
++                if (![texture nvmtlSurfaceOutPreread:[[part->prereads objectForKey:texture] unsignedLongLongValue]]) published = NO;
++            }
+             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index bb85995..529c8a3 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -58,7 +58,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
+   uint32_t _baseSlice, _baseLevel;
+   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
+   nvk_buffer _vramBuf; BOOL _vramOn;
+-  nvk_buffer _preread; size_t _prereadRow; uint64_t _prereadSerial; BOOL _prereadDirect, _prereadAgain;   // the last readback recorded with a command buffer (nvmtlPreread:)
++  nvk_buffer _preread; size_t _prereadRow; uint64_t _prereadSerial; BOOL _prereadDirect, _prereadAgain, _presented; unsigned _unshown;   // the last readback recorded with a command buffer (nvmtlPreread:)
+   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
+   BOOL _stex;
+   uint64_t _resid;
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 6f030a5..0b17c06 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -7969,6 +7969,7 @@ - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_blo
+     }
+     if ([drawable respondsToSelector:@selector(texture)]) {
+         _present = (NVMTLTexture *)[(id<CAMetalDrawable>)drawable texture];
++        NVMTLTexture *r = _present->_parent ?: _present; r->_presented = YES; r->_unshown = 0;
+         nvmtl_surf_dirty(self, _present);
+     }
+     if (!_presentations) _presentations = [NSMutableArray new];
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index a015738..4cb6f5f 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -8483,9 +8483,10 @@ void nvmtl_vk_pt_note(nvk_cmdbuf *c, uint32_t fs)
+ }
+ int nvmtl_pt_armed(void)
+ {
+-    static uint64_t next; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+-    if (g_pt_left <= 0 && now >= next) { next = now + 250000000ull;
+-        if (access(NVMTL_DEVTMP("/tmp/nvmtl-passtime-request"), F_OK) == 0) { unlink(NVMTL_DEVTMP("/tmp/nvmtl-passtime-request")); g_pt_left = 400; nvlog("passtime: ARMED for 400 passes"); } }
++    // NVMTL_PASS_TIME=N: 400 render passes are timed once this has been asked for N seconds
++    static double after = -1; static uint64_t t0;
++    if (after < 0) { const char *e = getenv("NVMTL_PASS_TIME"); after = e ? atof(e) : 0; t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
++    if (after > 0 && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 > after * 1e9) { after = 0; g_pt_left = 400; }
+     return g_pt_left > 0;
+ }
+ void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {

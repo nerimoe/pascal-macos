@@ -1,0 +1,254 @@
+--- a/src/nouveau/compiler/meson.build	2026-12-09 00:43:27
++++ b/src/nouveau/compiler/meson.build	2026-12-09 00:51:00
+@@ -18,6 +18,7 @@
+ libnak_c_files = files(
+   'nak.h',
+   'nak_nir.c',
++  'nak_nir_fast_conversions.c',
+   'nak_nir_flatten_loads.c',
+   'nak_nir_hoist_tex.c',
+   'nak_nir_split_address.c',
+--- a/src/nouveau/compiler/nak_nir.c	2026-12-09 00:43:27
++++ b/src/nouveau/compiler/nak_nir.c	2026-12-09 00:51:00
+@@ -2788,6 +2788,14 @@
+       }
+    } while (progress);
+ 
++   if (nak->sm >= 50 && nak->sm < 70 && !getenv("NAK_NO_FAST_CONV") &&
++       OPT(nir, nak_nir_fast_conversions)) {
++      OPT(nir, nir_opt_constant_folding);
++      OPT(nir, nir_opt_copy_prop);
++      OPT(nir, nir_opt_cse);
++      OPT(nir, nir_opt_dce);
++   }
++
+    OPT(nir, nir_opt_move, nir_move_comparisons | nir_move_load_ubo);
+ 
+    if (nak->sm < 70) {
+--- a/src/nouveau/compiler/nak_nir_fast_conversions.c	1970-01-01 09:00:00
++++ b/src/nouveau/compiler/nak_nir_fast_conversions.c	2026-12-09 01:00:03
+@@ -0,0 +1,214 @@
++/*
++ * SM50-62: fewer instructions around float to integer conversions.
++ *
++ * F2I saturates and turns a NaN into 0, so a clamp to the destination's range
++ * and a NaN check in front of it do nothing.  On these GPUs a conversion runs
++ * beside the ALU at a quarter of its rate, so one or two per channel are free
++ * while every min, max or select counts.  (For the same reason the 2^23 trick,
++ * which turns conversions into additions, makes image kernels slower.)
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "nak_private.h"
++#include "nir_builder.h"
++
++struct range {
++   float lo, hi;
++};
++
++/* x is a number and at least *k (or at most, with max_op == nir_op_fmin) */
++static bool
++one_bound(nir_scalar s, nir_op max_op, float *k)
++{
++   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != max_op)
++      return false;
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar c = nir_scalar_chase_alu_src(s, i);
++      if (nir_scalar_is_const(c) && isfinite(nir_scalar_as_float(c))) {
++         *k = nir_scalar_as_float(c);
++         return true;
++      }
++   }
++   return false;
++}
++
++/* Proves that s is a number in [lo, hi] */
++static bool
++get_range(nir_scalar s, struct range *r, unsigned depth)
++{
++   if (nir_scalar_is_const(s)) {
++      r->lo = r->hi = nir_scalar_as_float(s);
++      return isfinite(r->lo);
++   }
++   if (depth > 8 || !nir_scalar_is_alu(s) || s.def->bit_size != 32)
++      return false;
++
++   struct range a, b, c;
++   float k;
++   const nir_op op = nir_scalar_alu_op(s);
++   const unsigned n = nir_op_infos[op].num_inputs;
++#define SRC(i, out) get_range(nir_scalar_chase_alu_src(s, i), out, depth + 1)
++
++   switch (op) {
++   case nir_op_fsat:
++      *r = (struct range){ 0, 1 };
++      return true;
++
++   case nir_op_u2f32: {
++      const unsigned bits = nir_scalar_chase_alu_src(s, 0).def->bit_size;
++      *r = (struct range){ 0, bits == 8 ? 255 : bits == 16 ? 65535 : 4294967296.0f };
++      return bits <= 32;
++   }
++
++   case nir_op_fmin:
++   case nir_op_fmax: {
++      /* A clamp: the inner min or max also turns a NaN into its constant */
++      const nir_op inner = op == nir_op_fmin ? nir_op_fmax : nir_op_fmin;
++      for (unsigned i = 0; i < 2; i++) {
++         nir_scalar x = nir_scalar_chase_alu_src(s, i);
++         nir_scalar y = nir_scalar_chase_alu_src(s, 1 - i);
++         if (nir_scalar_is_const(y) && isfinite(nir_scalar_as_float(y)) &&
++             one_bound(x, inner, &k)) {
++            const float o = nir_scalar_as_float(y);
++            if (op == nir_op_fmin)
++               *r = (struct range){ MIN2(k, o), o };
++            else
++               *r = (struct range){ o, MAX2(k, o) };
++            return true;
++         }
++      }
++      if (!SRC(0, &a) || !SRC(1, &b))
++         return false;
++      if (op == nir_op_fmin)
++         *r = (struct range){ MIN2(a.lo, b.lo), MIN2(a.hi, b.hi) };
++      else
++         *r = (struct range){ MAX2(a.lo, b.lo), MAX2(a.hi, b.hi) };
++      return true;
++   }
++
++   case nir_op_bcsel:
++      if (!SRC(1, &a) || !SRC(2, &b))
++         return false;
++      *r = (struct range){ MIN2(a.lo, b.lo), MAX2(a.hi, b.hi) };
++      return true;
++
++   case nir_op_ffloor:
++   case nir_op_ftrunc:
++   case nir_op_fround_even:
++   case nir_op_fceil:
++      if (!SRC(0, &a))
++         return false;
++      *r = (struct range){ floorf(a.lo), ceilf(a.hi) };
++      return true;
++
++   case nir_op_fadd:
++      if (!SRC(0, &a) || !SRC(1, &b))
++         return false;
++      *r = (struct range){ a.lo + b.lo, a.hi + b.hi };
++      return isfinite(r->lo) && isfinite(r->hi);
++
++   case nir_op_fmul:
++   case nir_op_ffma:
++      if (!SRC(0, &a) || !SRC(1, &b) || a.lo < 0 || b.lo < 0)
++         return false;
++      c = (struct range){ 0, 0 };
++      if (n == 3 && !SRC(2, &c))
++         return false;
++      *r = (struct range){ a.lo * b.lo + c.lo, a.hi * b.hi + c.hi };
++      return isfinite(r->lo) && isfinite(r->hi);
++
++   default:
++      return false;
++   }
++#undef SRC
++}
++
++static bool
++is_f2u(nir_scalar s)
++{
++   if (!nir_scalar_is_alu(s))
++      return false;
++   const nir_op op = nir_scalar_alu_op(s);
++   return (op == nir_op_f2u8 || op == nir_op_f2u16 || op == nir_op_f2u32) &&
++          nir_scalar_chase_alu_src(s, 0).def->bit_size == 32;
++}
++
++/* x != x ? 0 : f2u(x), perhaps widened */
++static bool
++drop_nan_check(nir_builder *b, nir_alu_instr *sel, void *data)
++{
++   if (sel->op != nir_op_bcsel || sel->def.num_components != 1)
++      return false;
++   nir_scalar s = nir_get_scalar(&sel->def, 0);
++   nir_scalar cond = nir_scalar_chase_alu_src(s, 0);
++   nir_scalar zero = nir_scalar_chase_alu_src(s, 1);
++   nir_scalar conv = nir_scalar_chase_alu_src(s, 2);
++   nir_scalar wide = conv;
++   while (nir_scalar_is_alu(conv) && (nir_scalar_alu_op(conv) == nir_op_u2u32 ||
++                                      nir_scalar_alu_op(conv) == nir_op_u2u16 ||
++                                      nir_scalar_alu_op(conv) == nir_op_u2u8))
++      conv = nir_scalar_chase_alu_src(conv, 0);
++   if (!nir_scalar_is_const(zero) || nir_scalar_as_uint(zero) != 0 || !is_f2u(conv) ||
++       !nir_scalar_is_alu(cond) || nir_scalar_alu_op(cond) != nir_op_fneu)
++      return false;
++   nir_scalar x = nir_scalar_chase_alu_src(conv, 0);
++   if (!nir_scalar_equal(nir_scalar_chase_alu_src(cond, 0), x) ||
++       !nir_scalar_equal(nir_scalar_chase_alu_src(cond, 1), x))
++      return false;
++
++   b->cursor = nir_before_instr(&sel->instr);
++   nir_def_replace(&sel->def, nir_mov_scalar(b, wide));
++   return true;
++}
++
++static bool
++simplify_f2u(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   if ((alu->op != nir_op_f2u8 && alu->op != nir_op_f2u16) ||
++       alu->def.num_components != 1 || alu->src[0].src.ssa->bit_size != 32)
++      return false;
++   const unsigned bits = alu->def.bit_size;
++   const float max = bits == 8 ? 255 : 65535;
++   nir_scalar s = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
++
++   /* min(max(x, 0), max) or max(min(x, max), 0) */
++   if (nir_scalar_is_alu(s) &&
++       (nir_scalar_alu_op(s) == nir_op_fmin || nir_scalar_alu_op(s) == nir_op_fmax)) {
++      const bool min_outside = nir_scalar_alu_op(s) == nir_op_fmin;
++      const float outer = min_outside ? max : 0, inner = min_outside ? 0 : max;
++      for (unsigned i = 0; i < 2; i++) {
++         nir_scalar c = nir_scalar_chase_alu_src(s, i);
++         nir_scalar y = nir_scalar_chase_alu_src(s, 1 - i);
++         if (!nir_scalar_is_const(c) || nir_scalar_as_float(c) != outer ||
++             !nir_scalar_is_alu(y) ||
++             nir_scalar_alu_op(y) != (min_outside ? nir_op_fmax : nir_op_fmin))
++            continue;
++         for (unsigned j = 0; j < 2; j++) {
++            nir_scalar k = nir_scalar_chase_alu_src(y, j);
++            if (!nir_scalar_is_const(k) || nir_scalar_as_float(k) != inner)
++               continue;
++            nir_scalar x = nir_scalar_chase_alu_src(y, 1 - j);
++            b->cursor = nir_before_instr(&alu->instr);
++            nir_def *v = nir_mov_scalar(b, x);
++            nir_def_replace(&alu->def, bits == 8 ? nir_f2u8(b, v) : nir_f2u16(b, v));
++            return true;
++         }
++      }
++   }
++
++   /* An 8-bit destination takes a second, saturating conversion */
++   struct range r;
++   if (bits == 8 && get_range(s, &r, 0) && r.lo >= 0 && r.hi < 255.5f) {
++      b->cursor = nir_before_instr(&alu->instr);
++      nir_def_replace(&alu->def, nir_u2u8(b, nir_f2u32(b, nir_mov_scalar(b, s))));
++      return true;
++   }
++   return false;
++}
++
++bool
++nak_nir_fast_conversions(nir_shader *nir)
++{
++   bool progress = nir_shader_alu_pass(nir, drop_nan_check, nir_metadata_control_flow, NULL);
++   return nir_shader_alu_pass(nir, simplify_f2u, nir_metadata_control_flow, NULL) || progress;
++}
+--- a/src/nouveau/compiler/nak_private.h	2026-12-09 00:43:27
++++ b/src/nouveau/compiler/nak_private.h	2026-12-09 00:51:00
+@@ -201,6 +201,7 @@
+ })
+ 
+ bool nak_nir_flatten_loads(nir_shader *nir);
++bool nak_nir_fast_conversions(nir_shader *nir);
+ bool nak_nir_hoist_tex(nir_shader *nir);
+ bool nak_nir_tile_lanes(nir_shader *nir);
+ bool nak_nir_split_address(nir_shader *nir);

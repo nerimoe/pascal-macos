@@ -1,0 +1,58 @@
+From 06d03048dd44c876da8d8b260a0c4be4d24f4178 Mon Sep 17 00:00:00 2001
+From: neri <neri@local>
+Date: Fri, 16 Oct 2026 02:33:15 -0700
+Subject: [PATCH] nvk: only walk bindings up to the last one with immutable
+ samplers when creating a set (sparse binding numbers made every
+ vkAllocateDescriptorSets walk the whole binding array)
+
+---
+ src/nouveau/vulkan/nvk_descriptor_set.c        | 2 +-
+ src/nouveau/vulkan/nvk_descriptor_set_layout.c | 2 ++
+ src/nouveau/vulkan/nvk_descriptor_set_layout.h | 5 +++++
+ 3 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
+index f5f7a8ff879..7018117403c 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c
+@@ -860,7 +860,7 @@ nvk_descriptor_set_create(struct nvk_device *dev,
+ 
+    struct nvk_descriptor_writer w;
+    nvk_descriptor_writer_init_set(pdev, &w, set);
+-   for (uint32_t b = 0; b < layout->binding_count; b++) {
++   for (uint32_t b = 0; b < layout->immutable_sampler_binding_end; b++) {
+       if (layout->binding[b].type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+           layout->binding[b].type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+          continue;
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set_layout.c b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+index 26df475604a..aa319f86b0d 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+@@ -279,6 +279,8 @@ nvk_CreateDescriptorSetLayout(VkDevice device,
+       uint8_t max_plane_count = 1;
+ 
+       if (binding_has_immutable_samplers(binding)) {
++         layout->immutable_sampler_binding_end =
++            MAX2(layout->immutable_sampler_binding_end, b + 1);
+          layout->binding[b].immutable_samplers = samplers;
+          samplers += binding->descriptorCount;
+          for (uint32_t i = 0; i < binding->descriptorCount; i++) {
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set_layout.h b/src/nouveau/vulkan/nvk_descriptor_set_layout.h
+index 1948687c6d2..74568efd605 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.h
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.h
+@@ -60,6 +60,11 @@ struct nvk_descriptor_set_layout {
+    /* Number of bindings in this descriptor set */
+    uint32_t binding_count;
+ 
++   /* One past the last binding with immutable samplers (0 if none): binding
++    * numbers can be sparse, so binding_count may be large.
++    */
++   uint32_t immutable_sampler_binding_end;
++
+    /* Address to the embedded sampler descriptor buffer.
+     *
+     * This is allocated from nvk_device::heap and has the size
+-- 
+2.39.5 (Apple Git-154)
+

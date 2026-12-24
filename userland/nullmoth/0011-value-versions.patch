@@ -1,0 +1,350 @@
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 7450ac3..1ebd4f5 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -79,7 +79,7 @@ typedef int (*nvmtl_specfc_fn)(const char *ll, const uint32_t *idx, const uint32
+ static nvmtl_lower_fn xlate_lower;
+ typedef int (*nvmtl_lower_ex_fn)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *, uint32_t *, char *, size_t);
+ static nvmtl_lower_ex_fn xlate_lower_ex;
+-typedef int (*nvmtl_lower_g2_fn)(const uint8_t *, size_t, uint32_t, uint32_t, uint8_t **, size_t *, uint32_t *, char *, size_t);
++typedef int (*nvmtl_lower_g2_fn)(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, const uint8_t *, uint8_t **, size_t *, uint32_t *, char *, size_t);
+ static nvmtl_lower_g2_fn xlate_lower_g2;
+ typedef int (*nvmtl_to_uniform_fn)(const uint8_t *, size_t, uint8_t **, size_t *, char *, size_t);
+ static nvmtl_to_uniform_fn xlate_to_uniform;   /* the table of an unlowered module moved to a Uniform block */
+@@ -189,7 +189,7 @@ static int nvmtl_xlate_ready(void) {
+                 xlate ? "" : " - it has NO nvmtl_translate"); }
+         xlate_lower = (nvmtl_lower_fn)dlsym(h, "nvmtl_lower_buffer_addresses");
+         xlate_lower_ex = (nvmtl_lower_ex_fn)dlsym(h, "nvmtl_lower_buffer_addresses_ex");
+-        xlate_lower_g2 = (nvmtl_lower_g2_fn)dlsym(h, "nvmtl_lower_buffer_addresses_g2");
++        xlate_lower_g2 = (nvmtl_lower_g2_fn)dlsym(h, "nvmtl_lower_buffer_addresses_g3");
+         xlate_to_uniform = (nvmtl_to_uniform_fn)dlsym(h, "nvmtl_table_to_uniform");
+         if (!xlate_to_uniform) nvlog("translate: no nvmtl_table_to_uniform in this translator - a module that address lowering refuses is refused outright while the table is Uniform");
+         xlate_promote_uniform = (nvmtl_promote_uniform_fn)dlsym(h, "nvmtl_promote_gl_uniform");
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 438fcb7..d046d75 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -5197,6 +5197,7 @@ static int nvmtl_spirv_ssbo_table(const void *spv, size_t n)
+ static _Atomic unsigned long long g_g1_refused;
+ static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
+ static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
++static __thread uint32_t g_inl_fixed; static __thread const uint8_t *g_inl_area; static __thread int g_inl_nopipe;   /* a value version: its literals; its pipelines are made by the caller */
+ static __thread uint32_t g_inl_mask, g_inl_elig;   /* flag 4: the bindings this thread's next lowering reads as constants; those that could be */
+ static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t flags, uint32_t *info) {
+     if (flags & 4) { uint32_t got[4]; return nvmtl_address_shader_g_uncached(data, len, flags, info ? info : got); }
+@@ -5264,7 +5265,7 @@ static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t fl
+     const int ex = xlate_lower_ex && (nvmtl_align_guard_on() || ubo);
+     uint32_t g2[5] = {0};
+     if (flags & 4) {
+-        if (xlate_lower_g2(data, len, (flags & 0xffu) | 2u, g_inl_mask, &out, &n, g2, err, sizeof err)) { nvlog("inline constants: lowering REFUSED: %s", err); return nil; }
++        if (xlate_lower_g2(data, len, (flags & 0xffu) | 2u, g_inl_mask, g_inl_fixed, g_inl_area, &out, &n, g2, err, sizeof err)) { nvlog("inline constants: lowering REFUSED: %s", err); return nil; }
+         if (info) memcpy(info, g2, 4 * sizeof *info);
+         g_inl_elig = g2[4];
+     } else if (ex ? xlate_lower_ex(data, len, flags | (ubo ? 2u : 0u), &out, &n, info, err, sizeof err) : xlate_lower(data, len, &out, &n, err, sizeof err)) {
+@@ -6257,7 +6258,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
+     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
+         out->layout, VK_NULL_HANDLE, -1 };
+-    VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
++    if (!g_inl_nopipe) VKCK(nvmtl_opaque_CreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &out->pipe), "vkCreateComputePipelines");
+     out->mod = mod;
+     return 0;
+ }
+@@ -6317,7 +6318,8 @@ static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
+ static _Atomic unsigned long long g_inl_made, g_inl_runs;
+ /* The version of this kernel that reads the bound setBytes data as constants. One version per set of such bindings, at
+  * most 4; the first dispatch that could use one builds it. */
+-static nvk_pipeline *nvmtl_inline_pick(nvk_cmdbuf *c, nvk_pipeline *p)
++static nvk_pipeline *nvmtl_value_pick(nvmtl_bindtable *t, nvk_pipeline *p, uint32_t m, const uint32_t *threads, const uint32_t tg[3]);
++static nvk_pipeline *nvmtl_inline_pick(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t *threads, const uint32_t tg[3])
+ {
+     if (!p->inl_src || !p->inl_elig || c->icb_slot || !c->table) return p;
+     const nvmtl_bindtable *t = (const nvmtl_bindtable *)c->table;
+@@ -6343,10 +6345,139 @@ static nvk_pipeline *nvmtl_inline_pick(nvk_cmdbuf *c, nvk_pipeline *p)
+             if (!n || !(made & (made - 1))) nvlog("inline constants: kernel version %llu, bindings %#x of %#x%s", made, m, p->inl_elig, n ? "" : " FAILED - the normal one runs");
+         }
+         if (k < p->inl_n && p->inl_v[k]) v = (nvk_pipeline *)p->inl_v[k];
++        nvk_pipeline *f = nvmtl_value_pick((nvmtl_bindtable *)c->table, p, m, threads, tg);
++        if (f) v = f;
+     }
+     pthread_mutex_unlock(&g_ag_lock);
+     return v;
+ }
++static VkPipeline nvmtl_variant_make(nvk_pipeline *p, const uint32_t l[3])
++{
++    VkPipeline made = VK_NULL_HANDLE;
++    const uint32_t *wl = g_lim.maxComputeWorkGroupSize;
++    uint32_t sd[4] = { l[0], l[1], l[2], (p->lin && (l[0] > wl[0] || l[1] > wl[1] || l[2] > wl[2])) ? 1u : 0u };
++    VkSpecializationMapEntry me[4] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { 3, 12, 4 } };
++    VkSpecializationInfo si = { 4, me, 16, sd };
++    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
++        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
++        (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
++    VkResult r = nvmtl_create_compute_pipeline(g_dev, VK_NULL_HANDLE, &cpi, NULL, &made);
++    if (r == VK_SUCCESS) return made;
++    if (made) pvkDestroyPipeline(g_dev, made, NULL);
++    nvlog("vk: compute variant %ux%ux%u -> %d", l[0], l[1], l[2], r);
++    return VK_NULL_HANDLE;
++}
++/* Value versions. Filter radii, image sizes and MPS's layer parameters come through setBytes and repeat for every frame.
++ * A kernel dispatched NVMTL_VALUE_AFTER times with the same data gets a version with those values as literals: loops
++ * unroll, products and divisions fold. A background queue compiles it and the general version runs until it is there.
++ * Data that keeps changing (a time, an index) stays a hardware constant. NVMTL_VALUES=0 turns this off. */
++#define NVMTL_VALUE_AFTER 12u
++#define NVMTL_VALUE_SEEN 64u
++#define NVMTL_VALUE_VARS 32u
++struct nvmtl_spec {
++    struct { uint64_t hash; uint32_t binding, count; } seen[NVMTL_VALUE_SEEN];
++    struct { uint64_t hash; uint32_t mask, fixed; uint8_t *area; nvk_pipeline *pipe; int ready; } var[NVMTL_VALUE_VARS];
++    uint32_t nseen, nvar, turn, runs[NVMTL_NBUF];
++    dispatch_group_t building;
++};
++static _Atomic unsigned g_value_made;
++static int nvmtl_values_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("NVMTL_VALUES"); on = !(e && e[0] == '0'); }
++    return on;
++}
++static uint64_t nvmtl_value_hash(const uint8_t *d, uint32_t n)
++{
++    uint64_t h = 0x9e3779b97f4a7c15ull ^ n, w;
++    for (uint32_t i = 0; i < n; i += 8) { w = 0; memcpy(&w, d + i, n - i < 8 ? n - i : 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 32; }
++    return h;
++}
++static void nvmtl_value_build(nvk_pipeline *p, struct nvmtl_spec *s, uint32_t k, const uint32_t *threads, const uint32_t tg[3])
++{
++    static dispatch_queue_t q[2]; static dispatch_once_t once; static _Atomic unsigned turn;
++    dispatch_once(&once, ^{ for (int i = 0; i < 2; i++) q[i] = dispatch_queue_create("nvmtl.values", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
++    /* the group sizes this dispatch uses: the full one and those at the edges of the grid */
++    uint32_t ls[8][3], nl = 0;
++    for (uint32_t e = 0; e < 8; e++) {
++        uint32_t l[3]; int ok = 1;
++        for (int d = 0; d < 3; d++) {
++            const uint32_t tail = threads ? threads[d] % tg[d] : 0, full = threads ? threads[d] / tg[d] : 1;
++            l[d] = e >> d & 1 ? tail : tg[d];
++            if (!l[d] || (!(e >> d & 1) && !full)) ok = 0;
++        }
++        if (ok) memcpy(ls[nl++], l, sizeof l);
++    }
++    NSData *locals = [NSData dataWithBytes:ls length:nl * sizeof ls[0]];
++    const uint32_t mask = s->var[k].mask, fixed = s->var[k].fixed; const uint8_t *area = s->var[k].area;
++    const void *src = p->inl_src; const size_t srcn = p->inl_srcn;
++    dispatch_group_async(s->building, q[atomic_fetch_add(&turn, 1) & 1], ^{ @autoreleasepool {
++        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++        nvk_pipeline *v = calloc(1, sizeof *v);
++        g_inl_mask = mask; g_inl_fixed = fixed; g_inl_area = area; g_inl_nopipe = 1;
++        if (v && nvmtl_vk_compute_pipeline_create_g(src, srcn, 4, v)) { free(v); v = NULL; }
++        g_inl_fixed = 0; g_inl_area = NULL; g_inl_nopipe = 0;
++        const uint32_t (*l)[3] = locals.bytes; const uint32_t n = (uint32_t)(locals.length / sizeof *l);
++        if (v && (v->var = calloc(NVMTL_NVAR < 8 ? 8 : NVMTL_NVAR, sizeof *v->var))) {
++            v->capvar = NVMTL_NVAR < 8 ? 8 : NVMTL_NVAR;
++            for (uint32_t i = 0; i < n; i++) {
++                VkPipeline made = nvmtl_variant_make(v, l[i]);
++                if (!made) break;
++                memcpy(v->var[v->nvar].l, l[i], sizeof l[i]); v->var[v->nvar++].pipe = made;
++            }
++        }
++        if (v && v->nvar != n) { nvmtl_vk_pipeline_destroy(v); free(v); v = NULL; }
++        const unsigned made = atomic_fetch_add(&g_value_made, 1) + 1;
++        if (!v || !(made & (made - 1))) nvlog("value versions: %u made, bindings %#x of %#x as literals, %llu ms%s", made, fixed, mask,
++                                              (unsigned long long)((clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1000000), v ? "" : " - FAILED, the general version runs");
++        pthread_mutex_lock(&g_ag_lock); s->var[k].pipe = v; s->var[k].ready = 1; pthread_mutex_unlock(&g_ag_lock);
++    } });
++}
++/* g_ag_lock held. The version for the data bound now, or NULL. */
++static nvk_pipeline *nvmtl_value_pick(nvmtl_bindtable *t, nvk_pipeline *p, uint32_t m, const uint32_t *threads, const uint32_t tg[3])
++{
++    if (!nvmtl_values_on()) return NULL;
++    struct nvmtl_spec *s = p->spec;
++    if (!s) { if (!(s = calloc(1, sizeof *s))) return NULL; s->building = dispatch_group_create(); p->spec = s; }
++    uint32_t fixed = 0, open = 0; uint64_t key = 0;
++    for (uint32_t b = 0; b < NVMTL_NBUF; b++) {
++        if (!(m >> b & 1)) continue;
++        const nvmtl_slot *sl = &t->s[0][b];
++        const uint64_t h = nvmtl_value_hash(sl->inl, sl->inln);
++        uint32_t i = 0;
++        while (i < s->nseen && !(s->seen[i].hash == h && s->seen[i].binding == b)) i++;
++        if (i == s->nseen) {
++            if (s->nseen < NVMTL_VALUE_SEEN) s->nseen++;
++            else for (uint32_t n = 0; n < NVMTL_VALUE_SEEN; n++) { i = s->turn++ % NVMTL_VALUE_SEEN; if (s->seen[i].count < NVMTL_VALUE_AFTER) break; }
++            s->seen[i].hash = h; s->seen[i].binding = b; s->seen[i].count = 0;
++        }
++        if (s->seen[i].count < NVMTL_VALUE_AFTER) s->seen[i].count++;
++        if (s->runs[b] < 1u << 30) s->runs[b]++;
++        if (s->seen[i].count >= NVMTL_VALUE_AFTER) { fixed |= 1u << b; key = (key ^ h ^ b) * 0xc4ceb9fe1a85ec53ull; key ^= key >> 29; }
++        else if (s->runs[b] < 8 * NVMTL_VALUE_AFTER) open |= 1u << b;   /* may still turn out to repeat */
++    }
++    if (!fixed || open) return NULL;
++    for (uint32_t k = 0; k < s->nvar; k++)
++        if (s->var[k].hash == key && s->var[k].fixed == fixed && s->var[k].mask == m) return s->var[k].ready ? s->var[k].pipe : NULL;
++    if (s->nvar == NVMTL_VALUE_VARS || atomic_load(&g_value_made) >= 1024) return NULL;
++    uint8_t *area = calloc(1, NVMTL_INLINE_BYTES);
++    if (!area) return NULL;
++    for (uint32_t b = 0, at; b < NVMTL_NBUF; b++) if (fixed >> b & 1) { nvmtl_inline_slot(b, &at); memcpy(area + at, t->s[0][b].inl, t->s[0][b].inln); }
++    const uint32_t k = s->nvar++;
++    s->var[k].hash = key; s->var[k].mask = m; s->var[k].fixed = fixed; s->var[k].area = area;
++    nvmtl_value_build(p, s, k, threads, tg);
++    return NULL;
++}
++static void nvmtl_value_free(nvk_pipeline *p)
++{
++    struct nvmtl_spec *s = p->spec;
++    if (!s) return;
++    p->spec = NULL;
++    dispatch_group_wait(s->building, DISPATCH_TIME_FOREVER);
++    for (uint32_t k = 0; k < s->nvar; k++) { if (s->var[k].pipe) { nvmtl_vk_pipeline_destroy(s->var[k].pipe); free(s->var[k].pipe); } free(s->var[k].area); }
++    s->building = nil;
++    free(s);
++}
+ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
+ {
+     if (nvmtl_vk_tg_reject(l, NULL, "(variant)", p->lin)) return VK_NULL_HANDLE;
+@@ -6355,18 +6486,8 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
+     pthread_mutex_lock(&g_var_lock);
+     for (uint32_t i = 0; i < p->nvar; i++) if (!memcmp(p->var[i].l, l, sizeof p->var[i].l)) { found = (VkPipeline)p->var[i].pipe; break; }
+     if (!found) {
+-        const uint32_t *wl = g_lim.maxComputeWorkGroupSize;
+-        uint32_t sd[4] = { l[0], l[1], l[2], (p->lin && (l[0] > wl[0] || l[1] > wl[1] || l[2] > wl[2])) ? 1u : 0u };
+-        VkSpecializationMapEntry me[4] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { 3, 12, 4 } };
+-        VkSpecializationInfo si = { 4, me, 16, sd };
+-        VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+-            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
+-            (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
+-        VkResult r = nvmtl_create_compute_pipeline(g_dev, VK_NULL_HANDLE, &cpi, NULL, &found);
+-        if (r != VK_SUCCESS) {
+-            if (found) pvkDestroyPipeline(g_dev, found, NULL);
+-            nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
+-        }
++        found = nvmtl_variant_make(p, l);
++        if (!found) nvlog("vk: this dispatch is SKIPPED");
+         else {
+             if (p->nvar == p->capvar && p->capvar < NVMTL_NVAR_MAX) {
+                 uint32_t cap = p->capvar ? p->capvar * 2 : NVMTL_NVAR;
+@@ -7169,7 +7290,7 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
+     const int dt_slot = nvmtl_dt_begin(c, threads, tgIn);
+     uint32_t tg[3], groups[3];
+     for (int d = 0; d < 3; d++) { if (!tgIn[d] || !threads[d]) return; tg[d] = tgIn[d]; groups[d] = (threads[d] + tg[d] - 1) / tg[d]; }
+-    if (!(p = nvmtl_align_guard_pick(c, nvmtl_inline_pick(c, p)))) { c->skipped++; return; }
++    if (!(p = nvmtl_align_guard_pick(c, nvmtl_inline_pick(c, p, threads, tg)))) { c->skipped++; return; }
+     VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
+     if (!s[0] || !s[1]) { c->nobind = 1; return; }
+     c->nobind = 0;
+@@ -7276,7 +7397,7 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
+ {
+     uint32_t tg[3], g[3] = { 0, 0, 0 };
+     for (int d = 0; d < 3; d++) { if (!tgIn[d]) return; tg[d] = tgIn[d]; }
+-    if (!(p = nvmtl_align_guard_pick(c, nvmtl_inline_pick(c, p)))) { c->skipped++; return; }
++    if (!(p = nvmtl_align_guard_pick(c, nvmtl_inline_pick(c, p, NULL, tg)))) { c->skipped++; return; }
+     VkPipeline vp = nvmtl_compute_variant(p, tg);
+     if (!vp) { c->skipped++; return; }
+     VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
+@@ -12095,6 +12216,7 @@ static void nvmtl_destroy_pipe_once(VkPipeline *seen, uint32_t *nseen, uint32_t
+ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
+ {
+     if (!p || !g_dev) return;
++    nvmtl_value_free(p);
+     nvk_pipeline *uniform = p->gl_uniform_alt; p->gl_uniform_alt = NULL;
+     if (uniform) { nvmtl_vk_pipeline_destroy(uniform); free(uniform); }
+     VkPipeline seen[64]; uint32_t nseen = 0;
+diff --git a/plugin/nvmtl_vk.h b/plugin/nvmtl_vk.h
+index ce84634..349d80c 100644
+--- a/plugin/nvmtl_vk.h
++++ b/plugin/nvmtl_vk.h
+@@ -56,7 +56,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
+     uint64_t gmask[2][4]; uint32_t gmask_ok;
+     uint64_t gmask2[2][4], bmask2[4]; uint32_t gmask2_ok, bmask2_ok;   /* the same with the framebuffer-fetch set (3) left out like the heap (NVMTL_DESC_MASK) */
+     uint32_t ag_mask, ag_req; void *ag_src; size_t ag_srcn; void *ag_safe;
+-    void *inl_src; size_t inl_srcn; uint32_t inl_elig, inl_n, inl_m[4]; void *inl_v[4];   /* versions that read setBytes data as constants */
++    void *inl_src; size_t inl_srcn; uint32_t inl_elig, inl_n, inl_m[4]; void *inl_v[4]; struct nvmtl_spec *spec;   /* versions that read setBytes data as constants */
+     uint64_t shape_identity;
+     uint32_t lin;
+     uint64_t tbm[2][4]; uint32_t tbany;
+diff --git a/translator/wrapper/src/g2_inline.rs b/translator/wrapper/src/g2_inline.rs
+index 5df4542..bb1d3c5 100644
+--- a/translator/wrapper/src/g2_inline.rs
++++ b/translator/wrapper/src/g2_inline.rs
+@@ -18,7 +18,11 @@ fn lit(o: &Operand) -> Option<u32> { if let Operand::LiteralBit32(v) = o { Some(
+ #[derive(Clone, Debug)]
+ struct Site { f: usize, b: usize, i: usize, binding: u32, offset: u32, lanes: u32, lane_ty: u32, result_ty: u32 }
+ 
+-pub fn apply(bytes: &[u8], mask: u32) -> Result<(Vec<u8>, u32), String> {
++pub fn apply(bytes: &[u8], mask: u32) -> Result<(Vec<u8>, u32), String> { apply_values(bytes, mask, 0, &[]) }
++
++/// As `apply`; the bindings in `fixed` read the values in `area` (laid out like the inline area) as literals.
++pub fn apply_values(bytes: &[u8], mask: u32, fixed: u32, area: &[u8]) -> Result<(Vec<u8>, u32), String> {
++    let fixed = if area.len() >= INLINE_BYTES as usize { fixed } else { 0 };
+     let mut m = rspirv::dr::load_bytes(bytes).map_err(|e| e.to_string())?;
+     let defs: HashMap<u32, Instruction> = m.types_global_values.iter().filter_map(|i| Some((i.result_id?, i.clone()))).collect();
+     let Some(table) = m.annotations.iter().find_map(|a| match a.operands.as_slice() {
+@@ -159,10 +163,19 @@ pub fn apply(bytes: &[u8], mask: u32) -> Result<(Vec<u8>, u32), String> {
+         *cidx.entry(v).or_insert_with(|| { let n = fresh(); new.push((n, v)); n })
+     };
+     let one = want_const(1, &mut new_consts, &mut fresh);
++    let mut literals: Vec<(u32, u32, u32)> = Vec::new();
+     let mut plan: Vec<(Site, Vec<u32>)> = Vec::new();
+     for s in sites.iter().filter(|s| want & (1 << s.binding) != 0) {
+         let base = (slot_start(s.binding) + s.offset) / 4;
+-        let ks: Vec<u32> = (0..s.lanes).map(|k| want_const(base + k, &mut new_consts, &mut fresh)).collect();
++        let ks: Vec<u32> = (0..s.lanes).map(|k| {
++            if fixed & (1 << s.binding) == 0 { return want_const(base + k, &mut new_consts, &mut fresh); }
++            let at = ((base + k) * 4) as usize;
++            let bits = u32::from_le_bytes(area[at..at + 4].try_into().unwrap());
++            if let Some(l) = literals.iter().find(|l| l.1 == s.lane_ty && l.2 == bits) { return l.0; }
++            let n = fresh();
++            literals.push((n, s.lane_ty, bits));
++            n
++        }).collect();
+         plan.push((s.clone(), ks));
+     }
+     let take = |n: u32, m: &mut rspirv::dr::Module| -> Result<Instruction, String> {
+@@ -173,6 +186,7 @@ pub fn apply(bytes: &[u8], mask: u32) -> Result<(Vec<u8>, u32), String> {
+     let ptr_i = take(ptr_ty, &mut m)?;
+     let var_i = take(table, &mut m)?;
+     for &(n, v) in &new_consts { m.types_global_values.push(Instruction::new(Op::Constant, Some(uint), Some(n), vec![Operand::LiteralBit32(v)])); }
++    for &(n, t, v) in &literals { m.types_global_values.push(Instruction::new(Op::Constant, Some(t), Some(n), vec![Operand::LiteralBit32(v)])); }
+     m.types_global_values.push(Instruction::new(Op::TypeArray, None, Some(arr), vec![Operand::IdRef(uint), Operand::IdRef(cwords)]));
+     block_i.operands.push(Operand::IdRef(arr));
+     m.types_global_values.extend([block_i, ptr_i, var_i,
+@@ -186,7 +200,7 @@ pub fn apply(bytes: &[u8], mask: u32) -> Result<(Vec<u8>, u32), String> {
+         let result = m.functions[s.f].blocks[s.b].instructions[s.i].result_id.ok_or("load without a result")?;
+         let mut seq = Vec::new();
+         let mut lanes = Vec::new();
+-        for k in &ks {
++        if fixed & (1 << s.binding) != 0 { lanes.extend(&ks); } else { for k in &ks {
+             let (ac, w) = (fresh(), fresh());
+             seq.push(Instruction::new(Op::AccessChain, Some(puint), Some(ac), vec![Operand::IdRef(table), Operand::IdRef(one), Operand::IdRef(*k)]));
+             seq.push(Instruction::new(Op::Load, Some(uint), Some(w), vec![Operand::IdRef(ac)]));
+@@ -195,7 +209,7 @@ pub fn apply(bytes: &[u8], mask: u32) -> Result<(Vec<u8>, u32), String> {
+                 seq.push(Instruction::new(Op::Bitcast, Some(s.lane_ty), Some(c), vec![Operand::IdRef(w)]));
+                 lanes.push(c);
+             }
+-        }
++        } }
+         let last = if s.lanes == 1 {
+             Instruction::new(Op::CopyObject, Some(s.result_ty), Some(result), vec![Operand::IdRef(lanes[0])])
+         } else {
+diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
+index b26049e..bd6059b 100644
+--- a/translator/wrapper/src/lib.rs
++++ b/translator/wrapper/src/lib.rs
+@@ -1012,12 +1012,18 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
+ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
+     data: *const u8, len: usize, flags: u32, mask: u32, out: *mut *mut u8, out_len: *mut usize, info: *mut u32,
+     err: *mut c_char, err_len: usize,
++) -> i32 { nvmtl_lower_buffer_addresses_g3(data, len, flags, mask, 0, std::ptr::null(), out, out_len, info, err, err_len) }
++/// As g2; the bindings in `fixed` (part of `mask`) read `area`, INLINE_BYTES long, as literals.
++#[no_mangle]
++pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g3(
++    data: *const u8, len: usize, flags: u32, mask: u32, fixed: u32, area: *const u8, out: *mut *mut u8, out_len: *mut usize, info: *mut u32,
++    err: *mut c_char, err_len: usize,
+ ) -> i32 { guarded!(-1, err, err_len, {
+     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
+     let mut eligible = 0u32;
+     let r = buffer_addresses::lower_with(std::slice::from_raw_parts(data,len), flags & 8 == 0)
+         .and_then(|v| if flags & 2 != 0 { table_ubo::convert(&v) } else { Ok(v) })
+-        .and_then(|v| g2_inline::apply(&v, if flags & 4 != 0 { mask } else { 0 }).map(|(v, e)| { eligible = e; v }))
++        .and_then(|v| g2_inline::apply_values(&v, if flags & 4 != 0 { mask } else { 0 }, fixed, if area.is_null() { &[] } else { std::slice::from_raw_parts(area, g2_inline::INLINE_BYTES as usize) }).map(|(v, e)| { eligible = e; v }))
+         .and_then(|v| align_guard::guard_to(&v, if flags & 1 != 0 { Some(1) } else if flags & 16 != 0 { Some(4) } else { None }));
+     match r {
+         Ok((v, rep)) => {

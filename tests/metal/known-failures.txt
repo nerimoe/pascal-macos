@@ -1,0 +1,2 @@
+# No expected failures (GP108).
+# Keep the original sRGB tolerance; filtered samples retain hardware conversion.

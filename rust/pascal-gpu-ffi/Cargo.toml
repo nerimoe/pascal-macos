@@ -1,0 +1,18 @@
+[package]
+name = "pascal-gpu-ffi"
+description = "C ABI over nvhw for the PascalGPU kext (bring-up core)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+test = false
+
+[features]
+pmu = []
+pmu-trace = ["pmu", "nvhw/pmu-trace"]
+
+[dependencies]
+nvhw = { path = "../nvhw" }

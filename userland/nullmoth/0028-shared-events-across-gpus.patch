@@ -1,0 +1,231 @@
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -145,6 +145,7 @@
+   NSMutableSet *_resources;
+   NSMutableSet *_surfDirty;
+   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
++  id _lastWait; // the NVMTLSubmissionPart of the last event wait recorded in this command buffer
+   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
+   unsigned _nEncSealed;
+   CFTimeInterval _gpuStart, _gpuEnd;
+@@ -181,7 +182,7 @@
+ @interface NVMTLFence : NSObject <MTLFence> { @public id<MTLDevice> _dev; NSString *_label; } @end
+ @interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableArray *_allocs; } @end
+ @interface NVMTLEvent : NSObject <MTLEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; } @end
+-@interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; } @end
++@interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; id<MTLSharedEvent> _system; } - (id<MTLSharedEvent>)nvmtlSystemEventIfMade; @end
+ @interface NVMTLHeap : NSObject <MTLHeap> {
+   @public id<MTLDevice> _dev; NSUInteger _size; NSUInteger _used;
+   MTLStorageMode _storage; MTLCPUCacheMode _cache; NSString *_label;
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1389,10 +1389,12 @@
+     [cb->_surfOverwrites addObject:r];
+ }
+ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t);
++static BOOL nvmtl_surface_in_after_wait(NVMTLCommandBuffer *cb, NVMTLTexture *t);
+ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+     if (!t) return;
+     NVMTLTexture *r = t->_parent ? t->_parent : t;
+     if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
++    if (cb && cb->_lastWait && r->_surf && nvmtl_surface_in_after_wait(cb, t)) return;
+     // A prior committed buffer defines this GPU backing's contents.
+     // Importing the old CPU surface here would run ahead of this buffer and
+     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
+@@ -8512,16 +8514,58 @@
+ - (id<MTLDevice>)device { return _dev; }
+ - (NSString *)label { return _label; }
+ - (void)setLabel:(NSString *)l { _label = [l copy]; }
+-- (uint64_t)signaledValue { return nvmtl_event_read(_condition, &_value); }
+-- (void)setSignaledValue:(uint64_t)v { nvmtl_event_signal(self, _condition, &_value, _notifications, v); }
++// Another device's command buffer can only wait for or signal the system's own shared event: Intel's asks the event for
++// kernel command arguments, and ours threw "unrecognized selector" (Chrome's GPU process, four times in eight minutes).
++// The first message only that event understands makes one; from then on it holds the value, the waiters and the
++// notifications, and this object is a front for it. _system is set once, under _condition.
++- (id<MTLSharedEvent>)nvmtlSystemEvent {
++    [_condition lock];
++    const BOOL made = !_system;
++    if (made) {
++        id<MTLSharedEvent> e = [[NSClassFromString(@"_MTLSharedEvent") alloc] init];
++        e.signaledValue = _value; e.label = _label;
++        for (NSArray *n in _notifications) [self nvmtlNotifyFrom:e listener:n[0] atValue:[n[1] unsignedLongLongValue] block:n[2]];
++        [_notifications removeAllObjects];
++        _system = e; [_condition broadcast];
++    }
++    id<MTLSharedEvent> e = _system;
++    [_condition unlock];
++    if (made && e) nvmtl_pump_buffers();   // parts that wait for this event now listen to the system's (nvmtl_listen)
++    return e;
++}
++- (id<MTLSharedEvent>)nvmtlSystemEventIfMade { [_condition lock]; id<MTLSharedEvent> e = _system; [_condition unlock]; return e; }
++- (void)nvmtlNotifyFrom:(id<MTLSharedEvent>)e listener:(MTLSharedEventListener *)l atValue:(uint64_t)v block:(MTLSharedEventNotificationBlock)b {
++    __weak NVMTLSharedEvent *me = self;   // the system's event keeps the block until it fires
++    [e notifyListener:l atValue:v block:^(id<MTLSharedEvent> from, uint64_t value) { NVMTLSharedEvent *s = me; b(s ?: from, value); }];
++}
++- (id)forwardingTargetForSelector:(SEL)sel {
++    return [NSClassFromString(@"_MTLSharedEvent") instancesRespondToSelector:sel] ? [self nvmtlSystemEvent] : [super forwardingTargetForSelector:sel];
++}
++- (uint64_t)signaledValue { id<MTLSharedEvent> e = [self nvmtlSystemEventIfMade]; return e ? e.signaledValue : nvmtl_event_read(_condition, &_value); }
++- (void)setSignaledValue:(uint64_t)v {
++    [_condition lock]; id<MTLSharedEvent> e = _system;
++    if (!e) { nvmtl_event_signal_locked(self, _condition, &_value, _notifications, v); return; }
++    if (e.signaledValue < v) e.signaledValue = v;
++    [_condition unlock];
++    nvmtl_pump_buffers();
++}
+ - (MTLSharedEventHandle *)newSharedEventHandle {
+     static int said; if (!said++) nvlog("newSharedEventHandle: -> nil (cross-process event sharing is not built; this event lives in pid %d only)", getpid());
+     return nil; }
+ - (void)notifyListener:(MTLSharedEventListener *)l atValue:(uint64_t)v block:(MTLSharedEventNotificationBlock)b {
+-    nvmtl_event_notify(self, _condition, &_value, _notifications, l, v, b);
++    if (!l || !b) return;
++    [_condition lock]; id<MTLSharedEvent> e = _system;
++    if (!e) { nvmtl_event_notify_locked(self, _condition, &_value, _notifications, l, v, b); return; }
++    [_condition unlock];
++    [self nvmtlNotifyFrom:e listener:l atValue:v block:b];
+ }
+ - (BOOL)waitUntilSignaledValue:(uint64_t)v timeoutMS:(uint64_t)ms {
+-    return nvmtl_event_wait(_condition, &_value, v, ms);
++    const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (nvmtl_event_wait(_condition, &_value, v, ms, &_system)) return YES;
++    id<MTLSharedEvent> e = [self nvmtlSystemEventIfMade];
++    if (!e) return NO;
++    const uint64_t gone = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000000;
++    return [e waitUntilSignaledValue:v timeoutMS:ms == UINT64_MAX ? ms : ms > gone ? ms - gone : 0];
+ }
+ @end
+ 
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -26,6 +26,9 @@
+     BOOL claimed;
+     NSArray<NVMTLBuffer *> *copyInputs;
+     BOOL copyInputsPrepared, hasHostCopies;
++    BOOL listening;
++    NSMutableSet *surfacesAfter;   // of a wait: surfaces first used behind it
++    BOOL afterSystem;   // an earlier wait of this command buffer is for an event of the system's
+ }
+ @end
+ static _Atomic unsigned gsub_inflight;
+@@ -328,6 +331,35 @@
+             nvmtl_busy_write(t->_surf, t->_plane, seq, 1);
+         }
+     }
++}
++
++// Another device signals an event of the system's, and may have drawn into any surface before that.
++static BOOL nvmtl_event_is_system(id e) {
++    return [e isKindOfClass:[NVMTLSharedEvent class]] ? [(NVMTLSharedEvent *)e nvmtlSystemEventIfMade] != nil
++        : e && ![e isKindOfClass:[NVMTLEvent class]] && [e respondsToSelector:@selector(signaledValue)];
++}
++// Surfaces are read in while a command buffer is recorded. Behind a wait for another device that is too early: the pixels
++// are only there once the wait is over, so nvmtlAdvancePart reads them in then. An event of ours may turn into the
++// system's before that (the other device has not used it yet), so those surfaces are remembered as well.
++static BOOL nvmtl_surface_in_after_wait(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
++    NVMTLSubmissionPart *w = cb->_lastWait;
++    if (!w->surfacesAfter) w->surfacesAfter = [NSMutableSet new];
++    [w->surfacesAfter addObject:t];
++    return w->afterSystem || nvmtl_event_is_system(w->waitEvent);
++}
++static void nvmtl_pump_buffers(void);
++// A part waits for an event of the system's (another device's, or one of ours that another device uses): whoever signals
++// it does not know our queues, so ask to be told. Without this the command buffer never ran.
++static void nvmtl_listen(NVMTLSubmissionPart *part) {
++    if (part->listening) return;
++    id e = part->waitEvent;
++    if ([e isKindOfClass:[NVMTLSharedEvent class]]) e = [(NVMTLSharedEvent *)e nvmtlSystemEventIfMade];
++    if (!e || ![e respondsToSelector:@selector(notifyListener:atValue:block:)]) return;
++    static MTLSharedEventListener *listener; static dispatch_once_t once;
++    dispatch_once(&once, ^{ listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_queue_create("nvmtl.events",
++        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0))]; });
++    part->listening = YES;
++    [e notifyListener:listener atValue:part->value block:^(id<MTLSharedEvent> from, uint64_t value) { nvmtl_pump_buffers(); }];
+ }
+ 
+ @implementation NVMTLSubmissionPart
+@@ -459,6 +491,9 @@
+     [self nvmtlSealPartWithSignal:nil value:0 restart:YES];
+     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
+     part->waitEvent = event; part->value = value; [_parts addObject:part];
++    if (_lastWait) { NVMTLSubmissionPart *before = _lastWait; part->afterSystem = before->afterSystem || nvmtl_event_is_system(before->waitEvent); }
++    _lastWait = part;
++    if (nvmtl_event_is_system(event)) [_surfOverwrites removeAllObjects];   // the other device may draw over them
+ }
+ - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value {
+     if (!event || _committed) return;
+@@ -603,7 +638,7 @@
+     [(NVMTLResSet *)_resources removeAllObjects]; [_stTwins removeAllObjects];
+     // Applications may retain completed command buffers. Pending overwrite
+     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
+-    [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
++    [_surfOverwrites removeAllObjects]; _surfOverwrites = nil; _lastWait = nil;
+     if (!error) nvmtl_res2_cb_done(self);
+     [self nvmtlReleaseCapacity];
+ }
+@@ -719,6 +754,7 @@
+         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) return NO;
+         if (part->claimed) return NO;
+         if (part->waitEvent) {
++            if (part->afterSystem && part->surfacesAfter.count) return NO;   // reads surfaces in when it is reached
+             if (!nvmtl_evfold_on() || nvmtl_evfold_promised(part->waitEvent) < part->value) return NO;
+             part->waitFolded = YES; _nextSubmit++; nvmtl_evfold_census(&gEvFold, "event waits ordered by the channel (no CPU hold)");
+             continue;
+@@ -797,7 +833,12 @@
+             return YES;
+         }
+         uint64_t have = ((uint64_t(*)(id,SEL))objc_msgSend)(part->waitEvent,@selector(signaledValue));
+-        if (have < part->value) { @synchronized ([NVMTLCommandBuffer class]) { part->claimed = NO; } return NO; }
++        if (have < part->value) {
++            @synchronized ([NVMTLCommandBuffer class]) { part->claimed = NO; }
++            nvmtl_listen(part);
++            return NO;
++        }
++        if (part->surfacesAfter && (part->afterSystem || nvmtl_event_is_system(part->waitEvent))) for (NVMTLTexture *t in part->surfacesAfter) [t nvmtlSurfaceIn];
+     }
+     if (!ahead && part->commands.cb && !part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
+         [self nvmtlMarkScheduled];
+@@ -1085,10 +1126,10 @@
+ static uint64_t nvmtl_event_read(NSCondition *condition, uint64_t *storage) {
+     [condition lock]; uint64_t value = *storage; [condition unlock]; return value;
+ }
+-static void nvmtl_event_signal(id event, NSCondition *condition, uint64_t *storage,
++// The two _locked functions are entered with the condition locked and leave it unlocked.
++static void nvmtl_event_signal_locked(id event, NSCondition *condition, uint64_t *storage,
+                               NSMutableArray *notifications, uint64_t value) {
+     NSMutableArray *ready = [NSMutableArray new];
+-    [condition lock];
+     if (value > *storage) *storage = value;
+     value = *storage;
+     for (NSArray *notification in notifications)
+@@ -1102,22 +1143,25 @@
+     }
+     nvmtl_pump_buffers();
+ }
+-static void nvmtl_event_notify(id event, NSCondition *condition, uint64_t *storage,
++static void nvmtl_event_signal(id event, NSCondition *condition, uint64_t *storage, NSMutableArray *notifications, uint64_t value) {
++    [condition lock]; nvmtl_event_signal_locked(event, condition, storage, notifications, value);
++}
++static void nvmtl_event_notify_locked(id event, NSCondition *condition, uint64_t *storage,
+                               NSMutableArray *notifications, MTLSharedEventListener *listener,
+                               uint64_t wanted, MTLSharedEventNotificationBlock block) {
+-    if (!listener || !block) return;
+-    [condition lock]; uint64_t value = *storage;
++    uint64_t value = *storage;
+     if (value < wanted) [notifications addObject:@[listener, @(wanted), [block copy]]];
+     [condition unlock];
+     if (value >= wanted) dispatch_async(listener.dispatchQueue, ^{ block(event, value); });
+ }
+-static BOOL nvmtl_event_wait(NSCondition *condition, uint64_t *storage, uint64_t wanted, uint64_t milliseconds) {
++// Returns NO early once *moved is set: the value then lives in the system's event.
++static BOOL nvmtl_event_wait(NSCondition *condition, uint64_t *storage, uint64_t wanted, uint64_t milliseconds, __strong id<MTLSharedEvent> *moved) {
+     NSDate *deadline = milliseconds == UINT64_MAX ? nil : [NSDate dateWithTimeIntervalSinceNow:(double)milliseconds / 1000.0];
+     [condition lock];
+-    while (*storage < wanted) {
++    while (*storage < wanted && !*moved) {
+         if (!milliseconds) break;
+         if (deadline) { if (![condition waitUntilDate:deadline]) break; }
+         else [condition wait];
+     }
+-    BOOL done = *storage >= wanted; [condition unlock]; return done;
++    BOOL done = *storage >= wanted && !*moved; [condition unlock]; return done;
+ }

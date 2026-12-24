@@ -1,0 +1,12 @@
+--- a/src/nouveau/compiler/nak/sm50.rs
++++ b/src/nouveau/compiler/nak/sm50.rs
+@@ -756,7 +756,8 @@
+             match &self.srcs[1].src_ref {
+                 SrcRef::Zero | SrcRef::Reg(_) => {
+                     e.set_opcode(0x5c68);
+-                    e.set_reg_src(20..28, &self.srcs[1]);
++                    // The shared fneg bit below covers the modifier
++                    e.set_reg_src_ref(20..28, &self.srcs[1].src_ref);
+                 }
+                 SrcRef::Imm32(imm32) => {
+                     e.set_opcode(0x3868);

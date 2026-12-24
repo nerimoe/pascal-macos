@@ -1,0 +1,366 @@
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a3/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+--- a/src/nouveau/compiler/nak/api.rs	2026-12-07 22:19:01
++++ b/src/nouveau/compiler/nak/api.rs	2026-12-07 22:12:05
+@@ -590,6 +590,9 @@
+         pass!(s, opt_crs);
+         if !DEBUG.sm50_crs_always() {
+             pass!(s, opt_jump_thread);
++            if nak.sm >= 50 && std::env::var_os("NAK_NO_LOOP_BRANCH").is_none() {
++                pass!(s, opt_loop_branch);
++            }
+         }
+     }
+ 
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a3/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+--- a/src/nouveau/compiler/nak/from_nir.rs	2026-12-07 22:19:01
++++ b/src/nouveau/compiler/nak/from_nir.rs	2026-12-07 22:08:27
+@@ -450,6 +450,13 @@
+         !self.sm50_uniform_cf() || nl.divergent_break || nl.divergent_continue
+     }
+ 
++    /// Without continues the threads that stay in the loop reach its end
++    /// together, so a plain branch takes them back.
++    fn loop_needs_cnt(&self, nl: &nir_loop) -> bool {
++        self.loop_needs_crs(nl)
++            && (!self.sm50_uniform_cf() || nl.divergent_continue)
++    }
++
+     fn pop_crs_if_top(&mut self, target: &nir_block, sync_type: SyncType) {
+         if self.crs.last() == Some(&(target.index, sync_type)) {
+             self.crs.pop();
+@@ -4411,7 +4418,7 @@
+             && nb
+                 .parent()
+                 .as_loop()
+-                .is_some_and(|nl| self.loop_needs_crs(nl))
++                .is_some_and(|nl| self.loop_needs_cnt(nl))
+         {
+             b.push_op(OpPCnt {
+                 target: self.get_block_label(nb),
+@@ -4620,8 +4627,10 @@
+         self.parse_cf_list(ssa_alloc, phi_map, nl.iter_body());
+ 
+         if self.sm.sm() < 70 && self.loop_needs_crs(nl) {
+-            let header = nl.iter_body().next().unwrap().as_block().unwrap();
+-            self.pop_crs(header, SyncType::Cont);
++            if self.loop_needs_cnt(nl) {
++                let header = nl.iter_body().next().unwrap().as_block().unwrap();
++                self.pop_crs(header, SyncType::Cont);
++            }
+             let next_block = nl.cf_node.next().unwrap().as_block().unwrap();
+             self.pop_crs(next_block, SyncType::Brk);
+         }
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a3/src/nouveau/compiler/nak/opt_crs.rs b/src/nouveau/compiler/nak/opt_crs.rs
+--- a/src/nouveau/compiler/nak/opt_crs.rs	2026-12-07 22:19:01
++++ b/src/nouveau/compiler/nak/opt_crs.rs	2026-12-07 22:12:05
+@@ -3,8 +3,92 @@
+ 
+ use crate::ir::*;
+ 
+-use rustc_hash::FxHashSet;
++use rustc_hash::{FxHashMap, FxHashSet};
+ 
++/// Turns
++///
++///     ssy M; @!p bra E;  T: brk X;  E: ...; sync M;  M:
++///
++/// into
++///
++///     @p brk X;  T: bra E;  E: ...; bra M;  M:
++///
++/// The threads that break leave the loop, so the others have nobody to wait
++/// for at M.
++fn opt_pred_brk(f: &mut Function) -> bool {
++    let mut syncs: FxHashMap<Label, usize> = Default::default();
++    let mut preds: FxHashMap<Label, usize> = Default::default();
++    for b in f.blocks.iter() {
++        if let Some(i) = b.instrs.last() {
++            match &i.op {
++                Op::Sync(s) => *syncs.entry(s.target).or_default() += 1,
++                Op::Bra(br) => *preds.entry(br.target).or_default() += 1,
++                _ => (),
++            }
++        }
++    }
++
++    let index: FxHashMap<Label, usize> =
++        f.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
++
++    let mut progress = false;
++    for i in 0..f.blocks.len().saturating_sub(1) {
++        let n = f.blocks[i].instrs.len();
++        if n < 2 {
++            continue;
++        }
++        let Op::SSy(OpSSy { target: merge }) = &f.blocks[i].instrs[n - 2].op
++        else {
++            continue;
++        };
++        let merge = *merge;
++        let last = &f.blocks[i].instrs[n - 1];
++        let Op::Bra(bra) = &last.op else { continue };
++        if !bra.cond.is_true()
++            || last.pred.is_true()
++            || preds.get(&f.blocks[i + 1].label).is_some()
++            || preds.get(&bra.target) != Some(&1)
++            || syncs.get(&merge) != Some(&1)
++        {
++            continue;
++        }
++        let [brk] = &f.blocks[i + 1].instrs[..] else {
++            continue;
++        };
++        if !matches!(brk.op, Op::Brk(_)) || !brk.pred.is_true() {
++            continue;
++        }
++        // The other side has to be one block that ends in the only sync.
++        let other = bra.target;
++        let e = index[&other];
++        if e != i + 2 && f.blocks[e - 1].falls_through() {
++            continue;
++        }
++        let Some(sync) = f.blocks[e].instrs.last() else {
++            continue;
++        };
++        if !matches!(&sync.op, Op::Sync(s) if s.target == merge)
++            || !sync.pred.is_true()
++        {
++            continue;
++        }
++
++        let pred = last.pred.bnot();
++        let jump = |target| {
++            Op::Bra(OpBra { target, cond: true.into() }.into())
++        };
++        let mut brk = f.blocks[i + 1].instrs.pop().unwrap();
++        brk.pred = pred;
++        f.blocks[i].instrs.truncate(n - 2);
++        f.blocks[i].instrs.push(brk);
++        let k = f.blocks[e].instrs.len() - 1;
++        f.blocks[e].instrs[k].op = jump(merge);
++        f.blocks[i + 1].instrs.push(Instr::new(jump(other)));
++        progress = true;
++    }
++    progress
++}
++
+ fn opt_crs(f: &mut Function) {
+     let mut live_targets: FxHashSet<Label> = Default::default();
+     for b in f.blocks.iter() {
+@@ -36,9 +120,53 @@
+     });
+ }
+ 
++/// Turns `@p brk X; T: bra H` into `@!p bra H; T: brk X`: one branch per
++/// iteration. Threads that leave a loop early wait on the stack until the
++/// others are done, at most one entry for each.
++fn opt_loop_branch(f: &mut Function) -> bool {
++    let mut progress = false;
++    for i in 0..f.blocks.len().saturating_sub(1) {
++        let (Some(brk), [bra]) =
++            (f.blocks[i].instrs.last(), &f.blocks[i + 1].instrs[..])
++        else {
++            continue;
++        };
++        if !matches!(brk.op, Op::Brk(_))
++            || brk.pred.is_true()
++            || !bra.is_branch_always_taken()
++            || !matches!(bra.op, Op::Bra(_))
++            || f.blocks.pred_indices(i + 1).len() != 1
++        {
++            continue;
++        }
++        let mut brk = f.blocks[i].instrs.pop().unwrap();
++        let mut bra = f.blocks[i + 1].instrs.pop().unwrap();
++        bra.pred = brk.pred.bnot();
++        brk.pred = true.into();
++        f.blocks[i].instrs.push(bra);
++        f.blocks[i + 1].instrs.push(brk);
++        progress = true;
++    }
++    progress
++}
++
+ impl Shader<'_> {
++    /// After jump threading, which makes the block behind a break a branch
++    /// straight to the loop header.
++    pub fn opt_loop_branch(&mut self) {
++        for f in &mut self.functions {
++            if opt_loop_branch(f) {
++                crate::opt_jump_thread::rewrite_cfg(f);
++                self.info.max_crs_depth += 32;
++            }
++        }
++    }
++
+     pub fn opt_crs(&mut self) {
+         for f in &mut self.functions {
++            if self.sm.sm() >= 50 && opt_pred_brk(f) {
++                crate::opt_jump_thread::rewrite_cfg(f);
++            }
+             opt_crs(f);
+         }
+     }
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a3/src/nouveau/compiler/nak/opt_instr_sched_common.rs b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs	2026-12-07 22:19:01
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs	2026-12-07 21:48:22
+@@ -261,6 +261,22 @@
+         return 0;
+     }
+ 
++    if sm.sm() >= 50 && sm.sm() < 70 {
++        let lat = crate::sm50::sm50_lat();
++        match op {
++            Op::Ld(ld) => {
++                return match ld.access.space {
++                    MemSpace::Global(_) => lat.gmem,
++                    _ => lat.smem,
++                }
++            }
++            Op::Tex(_) | Op::Tld(_) | Op::Tld4(_) | Op::Txd(_) | Op::SuLd(_) => {
++                return lat.tex
++            }
++            _ => (),
++        }
++    }
++
+     match op {
+         // Multi-function unit
+         Op::Rro(_) | Op::MuFu(_) => 15,
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a3/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs b/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
+--- a/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs	2026-12-07 22:19:01
++++ b/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs	2026-12-07 21:51:33
+@@ -579,8 +579,15 @@
+                 );
+                 dep_instr.num_uses -= 1;
+                 if dep_instr.num_uses <= 0 {
+-                    future_ready_instrs
+-                        .insert(FutureReadyInstr::new(g, edge.head_idx));
++                    // The graph's own ready_cycle never changes: it is shared
++                    // between scheduling attempts.
++                    let exec = g.nodes[edge.head_idx].label.exec_latency;
++                    future_ready_instrs.insert(FutureReadyInstr {
++                        ready_cycle: Reverse(
++                            dep_instr.ready_cycle.saturating_sub(exec),
++                        ),
++                        index: edge.head_idx,
++                    });
+                 }
+             }
+ 
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a3/src/nouveau/compiler/nak/opt_jump_thread.rs b/src/nouveau/compiler/nak/opt_jump_thread.rs
+--- a/src/nouveau/compiler/nak/opt_jump_thread.rs	2026-12-07 22:19:01
++++ b/src/nouveau/compiler/nak/opt_jump_thread.rs	2026-12-07 22:08:27
+@@ -113,7 +113,7 @@
+     progress
+ }
+ 
+-fn rewrite_cfg(func: &mut Function) {
++pub(crate) fn rewrite_cfg(func: &mut Function) {
+     // CFGBuilder takes care of removing dead blocks for us
+     // We use the basic block's label to identify it
+     let mut builder = CFGBuilder::<_, _, FxBuildHasher>::new();
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a3/src/nouveau/compiler/nak/sm50.rs b/src/nouveau/compiler/nak/sm50.rs
+--- a/src/nouveau/compiler/nak/sm50.rs	2026-12-07 22:19:01
++++ b/src/nouveau/compiler/nak/sm50.rs	2026-12-07 21:48:22
+@@ -25,6 +25,10 @@
+     pub flow_nop: u8,
+     /// Bit 0: XMAD for low 32-bit multiplies; bit 1: for the high half
+     pub xmad: u32,
++    /// Scheduling estimates for global, texture and shared memory
++    pub gmem: u32,
++    pub tex: u32,
++    pub smem: u32,
+ }
+ 
+ pub fn sm50_lat() -> &'static Sm50Lat {
+@@ -40,6 +44,9 @@
+             paw: 13,
+             flow_nop: 2,
+             xmad: 3,
++            gmem: 32,
++            tex: 32,
++            smem: 32,
+         };
+         if let Ok(s) = std::env::var("NAK_SM50_LAT") {
+             for kv in s.split(',') {
+@@ -58,6 +65,9 @@
+                     "war" => l.war = v,
+                     "paw" => l.paw = v,
+                     "xmad" => l.xmad = v,
++                    "gmem" => l.gmem = v,
++                    "tex" => l.tex = v,
++                    "smem" => l.smem = v,
+                     "flow_nop" => l.flow_nop = v.min(15) as u8,
+                     unk => eprintln!("Unknown NAK_SM50_LAT key \"{unk}\""),
+                 }
+diff --color -ruN -x pascal -x __pycache__ -x *.orig -x *.rej a3/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c	2026-12-07 22:19:01
++++ b/src/nouveau/compiler/nak_nir.c	2026-12-07 22:15:13
+@@ -2159,6 +2159,7 @@
+    nir_block *a, *z;
+    nir_phi_instr *iv;
+    unsigned d;
++   unsigned step;
+    nir_def *n;
+    nir_op exit_op;
+    unsigned f;
+@@ -2242,7 +2243,7 @@
+ }
+ 
+ static nir_phi_instr *
+-nak_cg_punroll_counter(nir_block *a, nir_block *z, nir_def *def, unsigned *d)
++nak_cg_punroll_counter(nir_block *a, nir_block *z, nir_def *def, unsigned *d, unsigned *step)
+ {
+    nir_foreach_phi(phi, a) {
+       if (phi->def.bit_size != 32 || phi->def.num_components != 1)
+@@ -2260,8 +2261,10 @@
+       for (unsigned s = 0; s < 2; s++) {
+          if (add->src[s].src.ssa == &phi->def && add->src[s].swizzle[0] == 0 &&
+              nir_src_is_const(add->src[1 - s].src) &&
+-             nir_alu_src_as_uint(add->src[1 - s]) == 1)
++             nir_alu_src_as_uint(add->src[1 - s]) - 1 < (1u << 16)) {
++            *step = nir_alu_src_as_uint(add->src[1 - s]);
+             ok = true;
++         }
+       }
+       if (!ok)
+          continue;
+@@ -2351,21 +2354,23 @@
+    if (op != nir_op_ieq && op != nir_op_ige && op != nir_op_uge)
+       return false;
+ 
+-   unsigned d = 0;
++   unsigned d = 0, step = 1;
+    nir_phi_instr *iv = NULL;
+    nir_def *n = NULL;
+    for (unsigned s = 0; s < 2 && iv == NULL; s++) {
+       if (s == 1 && op != nir_op_ieq)
+          break;
+-      iv = nak_cg_punroll_counter(a, z, cmp->src[s].src.ssa, &d);
++      iv = nak_cg_punroll_counter(a, z, cmp->src[s].src.ssa, &d, &step);
+       n = cmp->src[1 - s].src.ssa;
+    }
+    if (iv == NULL || n->bit_size != 32 || n->num_components != 1)
+       return false;
++   if (step != 1 && op == nir_op_ieq)
++      return false;
+    if (nir_def_block(n)->index >= nir_loop_first_block(loop)->index)
+       return false;
+ 
+-   *p = (struct nak_cg_punroll_plan){ loop, a, z, iv, d, n, op, f };
++   *p = (struct nak_cg_punroll_plan){ loop, a, z, iv, d, step, n, op, f };
+    return true;
+ }
+ 
+@@ -2416,8 +2421,8 @@
+    }
+ 
+    nir_builder b = nir_builder_at(nir_after_block(mh));
+-   nir_def *t0 = p->d ? nir_iadd_imm(&b, &mphi[ivk]->def, 1) : &mphi[ivk]->def;
+-   nir_def *g = nir_uge(&b, nir_isub(&b, p->n, t0), nir_imm_int(&b, p->f));
++   nir_def *t0 = p->d ? nir_iadd_imm(&b, &mphi[ivk]->def, p->step) : &mphi[ivk]->def;
++   nir_def *g = nir_uge(&b, nir_isub(&b, p->n, t0), nir_imm_int(&b, (p->f - 1) * p->step + 1));
+    if (p->exit_op == nir_op_ige)
+       g = nir_iand(&b, nir_ilt(&b, t0, p->n), g);
+    else if (p->exit_op == nir_op_uge)
